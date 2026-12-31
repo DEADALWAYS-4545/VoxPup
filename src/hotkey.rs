@@ -1,58 +1,36 @@
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
-    const HOTKEY_ID_MUTE: i32 = 1;
-    const WM_HOTKEY: u32 = 0x0312;
-    const WM_QUIT: u32 = 0x0012;
-
-    const MOD_ALT: u32 = 0x0001;
-    const MOD_CONTROL: u32 = 0x0002;
-    const MOD_SHIFT: u32 = 0x0004;
-    const MOD_WIN: u32 = 0x0008;
-    const MOD_NOREPEAT: u32 = 0x4000;
-
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    struct Msg {
-        hwnd: *mut c_void,
-        message: u32,
-        wparam: usize,
-        lparam: isize,
-        time: u32,
-        pt: Point,
-    }
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12; // Alt
+    const VK_SHIFT: i32 = 0x10;
+    const VK_LWIN: i32 = 0x5B;
+    const VK_RWIN: i32 = 0x5C;
 
     #[link(name = "user32")]
     extern "system" {
-        fn RegisterHotKey(hwnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
-        fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
-        fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
-        fn PostThreadMessageW(thread_id: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct ParsedHotkey {
-        modifiers: u32,
-        vk: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        vk: i32,
     }
 
     fn parse_hotkey(spec: &str) -> Option<ParsedHotkey> {
-        let mut modifiers = MOD_NOREPEAT;
-        let mut vk: Option<u32> = None;
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut win = false;
+        let mut vk: Option<i32> = None;
 
         for raw in spec.split('+') {
             let part = raw.trim();
@@ -61,10 +39,10 @@ mod imp {
             }
             let upper = part.to_ascii_uppercase();
             match upper.as_str() {
-                "CTRL" | "CONTROL" => modifiers |= MOD_CONTROL,
-                "ALT" => modifiers |= MOD_ALT,
-                "SHIFT" => modifiers |= MOD_SHIFT,
-                "WIN" | "SUPER" | "META" => modifiers |= MOD_WIN,
+                "CTRL" | "CONTROL" => ctrl = true,
+                "ALT" => alt = true,
+                "SHIFT" => shift = true,
+                "WIN" | "SUPER" | "META" => win = true,
                 _ => {
                     vk = Some(parse_vk(&upper)?);
                 }
@@ -72,24 +50,90 @@ mod imp {
         }
 
         Some(ParsedHotkey {
-            modifiers,
+            ctrl,
+            alt,
+            shift,
+            win,
             vk: vk?,
         })
     }
 
-    fn parse_vk(upper: &str) -> Option<u32> {
+    /// Special helper so strings like "Ctrl+Numpad+" or "Numpad+" split safely without losing the trailing '+'.
+    fn parse_hotkey_safe(spec: &str) -> Option<ParsedHotkey> {
+        let trimmed = spec.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(prefix) = lower.strip_suffix("numpad+") {
+            let mut parsed = ParsedHotkey {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+                vk: 0x6B, // VK_ADD
+            };
+            for tok in prefix.split('+') {
+                match tok.trim() {
+                    "ctrl" | "control" => parsed.ctrl = true,
+                    "alt" => parsed.alt = true,
+                    "shift" => parsed.shift = true,
+                    "win" | "super" | "meta" => parsed.win = true,
+                    "" => {}
+                    _ => return None,
+                }
+            }
+            return Some(parsed);
+        }
+        if let Some(prefix) = lower.strip_suffix("plus") {
+            let mut parsed = ParsedHotkey {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+                vk: 0xBB, // VK_OEM_PLUS
+            };
+            for tok in prefix.split('+') {
+                match tok.trim() {
+                    "ctrl" | "control" => parsed.ctrl = true,
+                    "alt" => parsed.alt = true,
+                    "shift" => parsed.shift = true,
+                    "win" | "super" | "meta" => parsed.win = true,
+                    "" => {}
+                    _ => return None,
+                }
+            }
+            return Some(parsed);
+        }
+        parse_hotkey(trimmed)
+    }
+
+    fn parse_vk(upper: &str) -> Option<i32> {
         if upper.len() == 1 {
             let b = upper.as_bytes()[0];
             if b.is_ascii_alphabetic() || b.is_ascii_digit() {
-                return Some(b as u32);
+                return Some(b as i32);
             }
         }
         if let Some(num_str) = upper.strip_prefix('F') {
-            if let Ok(n) = num_str.parse::<u32>() {
+            if let Ok(n) = num_str.parse::<i32>() {
                 if (1..=24).contains(&n) {
                     return Some(0x70 + (n - 1));
                 }
             }
+        }
+        if let Some(num_str) = upper.strip_prefix("NUMPAD") {
+            if num_str.len() == 1 {
+                let b = num_str.as_bytes()[0];
+                if b.is_ascii_digit() {
+                    return Some(0x60 + (b - b'0') as i32);
+                }
+            }
+            return match num_str {
+                "+" | "ADD" | "PLUS" => Some(0x6B),
+                "-" | "SUB" | "SUBTRACT" | "MINUS" => Some(0x6D),
+                "*" | "MUL" | "MULTIPLY" => Some(0x6A),
+                "/" | "DIV" | "DIVIDE" => Some(0x6F),
+                "." | "DEC" | "DECIMAL" => Some(0x6E),
+                _ => None,
+            };
         }
         match upper {
             "SPACE" => Some(0x20),
@@ -101,14 +145,76 @@ mod imp {
             "PAGEDOWN" | "PGDN" => Some(0x22),
             "PAUSE" => Some(0x13),
             "SCROLLLOCK" => Some(0x91),
+            "MINUS" | "-" => Some(0xBD),
+            "EQUALS" | "=" => Some(0xBB),
+            "COMMA" | "," => Some(0xBC),
+            "PERIOD" | "." => Some(0xBE),
+            "SLASH" | "/" => Some(0xBF),
+            "SEMICOLON" | ";" => Some(0xBA),
+            "QUOTE" | "'" => Some(0xDE),
+            "BACKTICK" | "`" => Some(0xC0),
+            "BACKSLASH" | "\\" => Some(0xDC),
+            "LBRACKET" | "[" => Some(0xDB),
+            "RBRACKET" | "]" => Some(0xDD),
+            "ADD" => Some(0x6B),
+            "SUBTRACT" => Some(0x6D),
+            "MULTIPLY" => Some(0x6A),
+            "DIVIDE" => Some(0x6F),
+            "DECIMAL" => Some(0x6E),
             _ => None,
         }
     }
 
+    fn key_down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    /// Passive detector for numpad keys during hotkey recording so Numpad+ can be captured directly.
+    pub fn poll_recording_numpad_key() -> Option<String> {
+        let numpad = [
+            (0x6B, "Numpad+"),
+            (0x6D, "Numpad-"),
+            (0x6A, "Numpad*"),
+            (0x6F, "Numpad/"),
+            (0x6E, "Numpad."),
+            (0x60, "Numpad0"),
+            (0x61, "Numpad1"),
+            (0x62, "Numpad2"),
+            (0x63, "Numpad3"),
+            (0x64, "Numpad4"),
+            (0x65, "Numpad5"),
+            (0x66, "Numpad6"),
+            (0x67, "Numpad7"),
+            (0x68, "Numpad8"),
+            (0x69, "Numpad9"),
+        ];
+        let mut mods = Vec::new();
+        if key_down(VK_CONTROL) {
+            mods.push("Ctrl");
+        }
+        if key_down(VK_MENU) {
+            mods.push("Alt");
+        }
+        if key_down(VK_SHIFT) {
+            mods.push("Shift");
+        }
+        for (vk, name) in numpad {
+            if key_down(vk) {
+                if mods.is_empty() {
+                    return Some(name.to_string());
+                } else {
+                    return Some(format!("{}+{name}", mods.join("+")));
+                }
+            }
+        }
+        None
+    }
+
+    /// Passive global hotkey listener using GetAsyncKeyState so keys are NEVER blocked
+    /// and can be shared in parallel with Discord, OBS, and Stream Deck.
     pub struct GlobalHotkey {
         triggered: Arc<AtomicBool>,
-        current: Mutex<Option<String>>,
-        thread_id: Arc<AtomicU32>,
+        stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
         ctx: egui::Context,
         pub last_error: Option<String>,
@@ -118,8 +224,7 @@ mod imp {
         pub fn new(initial: Option<&str>, ctx: egui::Context) -> Self {
             let mut hk = Self {
                 triggered: Arc::new(AtomicBool::new(false)),
-                current: Mutex::new(None),
-                thread_id: Arc::new(AtomicU32::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
                 thread: None,
                 ctx,
                 last_error: None,
@@ -133,78 +238,42 @@ mod imp {
         pub fn set(&mut self, spec: Option<&str>) -> Result<(), String> {
             self.stop_thread();
             self.last_error = None;
-            if let Ok(mut c) = self.current.lock() {
-                *c = None;
-            }
 
             let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
                 return Ok(());
             };
-            let parsed = parse_hotkey(raw)
-                .ok_or_else(|| format!("Unsupported hotkey: {raw}"))?;
+            let Some(parsed) = parse_hotkey_safe(raw) else {
+                let msg = format!("Unsupported hotkey: {raw}");
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            };
 
-            let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
             let triggered = Arc::clone(&self.triggered);
-            let tid_slot = Arc::clone(&self.thread_id);
+            let stop = Arc::new(AtomicBool::new(false));
+            self.stop = Arc::clone(&stop);
             let ctx = self.ctx.clone();
-            let raw_owned = raw.to_string();
 
-            let handle = thread::spawn(move || unsafe {
-                let tid = GetCurrentThreadId();
-                tid_slot.store(tid, Ordering::SeqCst);
+            self.thread = Some(thread::spawn(move || {
+                // Avoid firing immediately if the key is still held right after recording.
+                let mut was_down = true;
+                while !stop.load(Ordering::Relaxed) {
+                    let main_down = key_down(parsed.vk);
+                    let mods_ok = (!parsed.ctrl || key_down(VK_CONTROL))
+                        && (!parsed.alt || key_down(VK_MENU))
+                        && (!parsed.shift || key_down(VK_SHIFT))
+                        && (!parsed.win || key_down(VK_LWIN) || key_down(VK_RWIN));
 
-                if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID_MUTE, parsed.modifiers, parsed.vk)
-                    == 0
-                {
-                    let _ = tx.send(Err(format!(
-                        "Could not register {raw_owned} (already in use?)"
-                    )));
-                    tid_slot.store(0, Ordering::SeqCst);
-                    return;
-                }
-                let _ = tx.send(Ok(()));
-
-                let mut msg = Msg {
-                    hwnd: std::ptr::null_mut(),
-                    message: 0,
-                    wparam: 0,
-                    lparam: 0,
-                    time: 0,
-                    pt: Point { x: 0, y: 0 },
-                };
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    if msg.message == WM_HOTKEY && msg.wparam == HOTKEY_ID_MUTE as usize {
+                    let is_down = main_down && mods_ok;
+                    if is_down && !was_down {
                         triggered.store(true, Ordering::SeqCst);
                         ctx.request_repaint();
-                    } else if msg.message == WM_QUIT {
-                        break;
                     }
+                    was_down = is_down;
+                    thread::sleep(Duration::from_millis(25));
                 }
+            }));
 
-                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_MUTE);
-                tid_slot.store(0, Ordering::SeqCst);
-            });
-
-            match rx.recv() {
-                Ok(Ok(())) => {
-                    self.thread = Some(handle);
-                    if let Ok(mut c) = self.current.lock() {
-                        *c = Some(raw.to_string());
-                    }
-                    Ok(())
-                }
-                Ok(Err(e)) => {
-                    let _ = handle.join();
-                    self.last_error = Some(e.clone());
-                    Err(e)
-                }
-                Err(_) => {
-                    let _ = handle.join();
-                    let msg = "Hotkey listener failed to start".to_string();
-                    self.last_error = Some(msg.clone());
-                    Err(msg)
-                }
-            }
+            Ok(())
         }
 
         pub fn take_triggered(&self) -> bool {
@@ -212,12 +281,7 @@ mod imp {
         }
 
         fn stop_thread(&mut self) {
-            let tid = self.thread_id.load(Ordering::SeqCst);
-            if tid != 0 {
-                unsafe {
-                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
-                }
-            }
+            self.stop.store(true, Ordering::Relaxed);
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
@@ -233,6 +297,9 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
+    pub fn poll_recording_numpad_key() -> Option<String> {
+        None
+    }
     pub struct GlobalHotkey {
         pub last_error: Option<String>,
     }
@@ -249,4 +316,4 @@ mod imp {
     }
 }
 
-pub use imp::GlobalHotkey;
+pub use imp::{poll_recording_numpad_key, GlobalHotkey};

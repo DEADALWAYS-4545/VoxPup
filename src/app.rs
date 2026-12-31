@@ -1319,14 +1319,14 @@ impl PngTuberApp {
         };
         painter.image(tex.id(), avatar_rect, uv, tint);
 
-        // In-app muted icon badge (Discord-style red mic with slash)
+        // In-app muted icon (clean coral-red mic with slash, placed bottom-left like requested)
         if self.config.muted && self.config.show_mute_icon {
-            let badge_r = (draw_w.min(draw_h) * 0.115).clamp(18.0, 42.0);
-            let badge_center = Pos2::new(
-                avatar_rect.right() - badge_r * 0.95,
-                avatar_rect.bottom() - badge_r * 0.95,
+            let icon_r = (draw_w.min(draw_h) * 0.145).clamp(24.0, 62.0);
+            let icon_center = Pos2::new(
+                avatar_rect.left() + icon_r * 0.55,
+                avatar_rect.bottom() - icon_r * 1.15,
             );
-            draw_mute_badge(&painter, badge_center, badge_r);
+            draw_mute_badge(&painter, icon_center, icon_r);
         }
 
         let stage_resp = ui.interact(rect, ui.id().with("stage_interact"), Sense::click());
@@ -2612,56 +2612,64 @@ fn configure_theme(ctx: &egui::Context) {
 }
 
 fn draw_mute_badge(painter: &egui::Painter, center: Pos2, radius: f32) {
-    // Subtle dark outer ring for contrast over both light and dark avatars
-    painter.circle_filled(center, radius + 3.0, Color32::from_rgba_unmultiplied(13, 15, 20, 225));
-    painter.circle_filled(center, radius, ACCENT_RED);
+    // Clean transparent-background coral-red mic with diagonal slash (bottom-left -> top-right)
+    let red = Color32::from_rgb(242, 63, 67);
+    let stroke_w = (radius * 0.165).clamp(2.8, 7.0);
 
-    let white = Color32::WHITE;
-    let stroke_w = (radius * 0.13).clamp(2.0, 4.5);
-
-    // Microphone capsule
-    let cap_w = radius * 0.42;
-    let cap_h = radius * 0.62;
+    // Microphone capsule (top rounded body)
+    let cap_w = radius * 0.54;
+    let cap_h = radius * 0.86;
     let cap_rect = Rect::from_center_size(
-        Pos2::new(center.x, center.y - radius * 0.12),
+        Pos2::new(center.x, center.y - radius * 0.18),
         Vec2::new(cap_w, cap_h),
     );
-    painter.rect_filled(cap_rect, CornerRadius::same((cap_w * 0.5) as u8), white);
+    painter.rect_filled(cap_rect, CornerRadius::same((cap_w * 0.5) as u8), red);
 
-    // Stand U-arc + stem + base
-    let arc_y = center.y + radius * 0.04;
-    let arc_r = radius * 0.36;
-    let mut pts = Vec::with_capacity(13);
-    for i in 0..=12 {
-        let a = std::f32::consts::PI * (i as f32 / 12.0);
+    // Stand U-arc
+    let arc_y = center.y - radius * 0.04;
+    let arc_r = radius * 0.50;
+    let mut pts = Vec::with_capacity(17);
+    for i in 0..=16 {
+        let a = std::f32::consts::PI * (i as f32 / 16.0);
         pts.push(Pos2::new(
             center.x + a.cos() * arc_r,
-            arc_y + a.sin() * arc_r * 0.9,
+            arc_y + a.sin() * arc_r * 0.92,
         ));
     }
-    painter.add(egui::Shape::line(pts, Stroke::new(stroke_w * 0.85, white)));
-    let stem_top = arc_y + arc_r * 0.9;
-    let stem_bot = center.y + radius * 0.56;
+    painter.add(egui::Shape::line(pts, Stroke::new(stroke_w * 0.92, red)));
+
+    // Stem + flat horizontal base
+    let stem_top = arc_y + arc_r * 0.92;
+    let stem_bot = center.y + radius * 0.72;
     painter.line_segment(
         [Pos2::new(center.x, stem_top), Pos2::new(center.x, stem_bot)],
-        Stroke::new(stroke_w * 0.85, white),
+        Stroke::new(stroke_w * 0.95, red),
     );
     painter.line_segment(
         [
-            Pos2::new(center.x - radius * 0.24, stem_bot),
-            Pos2::new(center.x + radius * 0.24, stem_bot),
+            Pos2::new(center.x - radius * 0.34, stem_bot),
+            Pos2::new(center.x + radius * 0.34, stem_bot),
         ],
-        Stroke::new(stroke_w * 0.85, white),
+        Stroke::new(stroke_w * 0.95, red),
     );
 
-    // Diagonal slash (dark halo + crisp white line)
-    let p1 = Pos2::new(center.x - radius * 0.52, center.y - radius * 0.52);
-    let p2 = Pos2::new(center.x + radius * 0.52, center.y + radius * 0.52);
-    painter.line_segment([p1, p2], Stroke::new(stroke_w * 1.9, ACCENT_RED));
-    painter.line_segment([p1, p2], Stroke::new(stroke_w * 1.05, white));
+    // Cutout gap along slash so the slash visibly separates the mic parts
+    let p_bl = Pos2::new(center.x - radius * 0.74, center.y + radius * 0.68);
+    let p_tr = Pos2::new(center.x + radius * 0.74, center.y - radius * 0.68);
+    painter.line_segment([p_bl, p_tr], Stroke::new(stroke_w * 1.9, Color32::TRANSPARENT));
+
+    // Bold diagonal red slash (bottom-left to top-right) with rounded caps
+    painter.line_segment([p_bl, p_tr], Stroke::new(stroke_w * 0.98, red));
+    painter.circle_filled(p_bl, stroke_w * 0.49, red);
+    painter.circle_filled(p_tr, stroke_w * 0.49, red);
 }
 
 fn capture_hotkey_input(ctx: &egui::Context) -> Option<Option<String>> {
+    // Check numpad keys directly via Win32 so Numpad+ / Numpad- / etc. always capture accurately.
+    if let Some(numpad_spec) = crate::hotkey::poll_recording_numpad_key() {
+        return Some(Some(numpad_spec));
+    }
+
     ctx.input(|i| {
         if i.key_pressed(Key::Escape) {
             return Some(None);
@@ -2731,6 +2739,18 @@ fn capture_hotkey_input(ctx: &egui::Context) -> Option<Option<String>> {
                     Key::End => "End",
                     Key::PageUp => "PageUp",
                     Key::PageDown => "PageDown",
+                    Key::Plus => "Plus",
+                    Key::Minus => "Minus",
+                    Key::Comma => "Comma",
+                    Key::Period => "Period",
+                    Key::Slash => "Slash",
+                    Key::Semicolon => "Semicolon",
+                    Key::Quote => "Quote",
+                    Key::Backtick => "Backtick",
+                    Key::Backslash => "Backslash",
+                    Key::OpenBracket => "LBracket",
+                    Key::CloseBracket => "RBracket",
+                    Key::Equals => "Equals",
                     _ => continue,
                 };
 
