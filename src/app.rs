@@ -2194,7 +2194,7 @@ impl eframe::App for PngTuberApp {
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.config.save();
     }
 }
