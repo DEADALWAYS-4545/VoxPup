@@ -9,20 +9,18 @@ pub enum TrayAction {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::TrayAction;
-    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+    use std::sync::{Arc, Mutex};
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     pub struct TrayState {
         _icon: TrayIcon,
-        id_show: MenuId,
-        id_mute: MenuId,
-        id_obs: MenuId,
-        id_quit: MenuId,
         mute_item: MenuItem,
+        queue: Arc<Mutex<Vec<TrayAction>>>,
     }
 
     impl TrayState {
-        pub fn new(initial_muted: bool) -> Option<Self> {
+        pub fn new(initial_muted: bool, ctx: egui::Context) -> Option<Self> {
             let png = include_bytes!("../assets/icon.png");
             let img = image::load_from_memory(png).ok()?.into_rgba8();
             let (w, h) = img.dimensions();
@@ -57,13 +55,57 @@ mod imp {
                 .build()
                 .ok()?;
 
+            let queue: Arc<Mutex<Vec<TrayAction>>> = Arc::new(Mutex::new(Vec::new()));
+
+            // Wake egui immediately on tray clicks even when the window is hidden.
+            let q_click = Arc::clone(&queue);
+            let ctx_click = ctx.clone();
+            TrayIconEvent::set_event_handler(Some(move |ev| {
+                let trigger = matches!(
+                    ev,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                );
+                if trigger {
+                    if let Ok(mut q) = q_click.lock() {
+                        q.push(TrayAction::Show);
+                    }
+                    ctx_click.request_repaint();
+                }
+            }));
+
+            let q_menu = Arc::clone(&queue);
+            let ctx_menu = ctx;
+            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+                let action = if ev.id == id_show {
+                    Some(TrayAction::Show)
+                } else if ev.id == id_mute {
+                    Some(TrayAction::ToggleMute)
+                } else if ev.id == id_obs {
+                    Some(TrayAction::ToggleObs)
+                } else if ev.id == id_quit {
+                    Some(TrayAction::Quit)
+                } else {
+                    None
+                };
+                if let Some(a) = action {
+                    if let Ok(mut q) = q_menu.lock() {
+                        q.push(a);
+                    }
+                    ctx_menu.request_repaint();
+                }
+            }));
+
             Some(Self {
                 _icon: tray,
-                id_show,
-                id_mute,
-                id_obs,
-                id_quit,
                 mute_item,
+                queue,
             })
         }
 
@@ -76,35 +118,17 @@ mod imp {
         }
 
         pub fn poll_events(&self) -> Vec<TrayAction> {
-            let mut actions = Vec::new();
-            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = ev
-                {
-                    actions.push(TrayAction::Show);
-                } else if let TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } = ev
-                {
-                    actions.push(TrayAction::Show);
-                }
+            match self.queue.lock() {
+                Ok(mut q) => std::mem::take(&mut *q),
+                Err(_) => Vec::new(),
             }
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                if ev.id == self.id_show {
-                    actions.push(TrayAction::Show);
-                } else if ev.id == self.id_mute {
-                    actions.push(TrayAction::ToggleMute);
-                } else if ev.id == self.id_obs {
-                    actions.push(TrayAction::ToggleObs);
-                } else if ev.id == self.id_quit {
-                    actions.push(TrayAction::Quit);
-                }
-            }
-            actions
+        }
+    }
+
+    impl Drop for TrayState {
+        fn drop(&mut self) {
+            TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+            MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
         }
     }
 }
@@ -114,7 +138,7 @@ mod imp {
     use super::TrayAction;
     pub struct TrayState;
     impl TrayState {
-        pub fn new(_initial_muted: bool) -> Option<Self> {
+        pub fn new(_initial_muted: bool, _ctx: egui::Context) -> Option<Self> {
             None
         }
         pub fn set_muted_label(&self, _muted: bool) {}

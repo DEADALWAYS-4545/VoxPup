@@ -20,6 +20,12 @@ mod updater;
 use app::PngTuberApp;
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "windows")]
+    let _instance_guard = match win_single_instance::acquire() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let log_path = std::env::temp_dir().join("voxpup-panic.log");
@@ -58,4 +64,68 @@ fn load_app_icon() -> Option<egui::IconData> {
         width,
         height,
     })
+}
+
+#[cfg(target_os = "windows")]
+mod win_single_instance {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    pub struct InstanceGuard(*mut c_void);
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Returns `Some(guard)` if this is the first instance, or `None` after focusing the existing window.
+    pub fn acquire() -> Option<InstanceGuard> {
+        let name = to_wide("VoxPupSingleInstanceMutex");
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Some(InstanceGuard(ptr::null_mut()));
+        }
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already_exists {
+            let title = to_wide("VoxPup");
+            unsafe {
+                let hwnd = FindWindowW(ptr::null(), title.as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(InstanceGuard(handle))
+    }
 }

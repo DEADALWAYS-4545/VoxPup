@@ -335,7 +335,7 @@ impl PngTuberApp {
         let show_onboarding = !config.onboarding_done;
         let auto_check = config.auto_check_updates;
         let update_channel = config.update_channel;
-        let tray = TrayState::new(config.muted);
+        let tray = TrayState::new(config.muted, ctx.clone());
 
         let mut app = Self {
             config,
@@ -2216,6 +2216,7 @@ impl eframe::App for PngTuberApp {
             && !self.allow_quit
             && ctx.input(|i| i.viewport().close_requested())
         {
+            let _ = self.config.save();
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hidden_to_tray = true;
@@ -2247,14 +2248,24 @@ impl eframe::App for PngTuberApp {
                     self.hidden_to_tray = false;
                     self.hide_ui = !self.hide_ui;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::Quit => {
                     self.allow_quit = true;
                     let _ = self.config.save();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    // Drop tray icon immediately so no ghost icon remains in Windows notification area.
+                    drop(self.tray.take());
+                    std::process::exit(0);
                 }
             }
+        }
+
+        // When hidden in tray, avoid busy rendering while staying responsive to tray events.
+        if self.hidden_to_tray {
+            self.poll_update_events();
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
         }
 
         let toggle_obs = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
@@ -2313,6 +2324,7 @@ impl eframe::App for PngTuberApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.config.save();
+        drop(self.tray.take());
     }
 }
 

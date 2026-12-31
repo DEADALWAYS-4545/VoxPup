@@ -13,6 +13,7 @@
 
 [Setup]
 AppId={{8F6C2B41-9E3A-4D7B-A812-5C3E1F9B4021}
+AppMutex=VoxPupSingleInstanceMutex
 AppName=VoxPup
 AppVersion={#MyAppVersion}
 AppVerName=VoxPup {#MyAppVersion}
