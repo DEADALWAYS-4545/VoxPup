@@ -28,7 +28,8 @@ fn main() -> eframe::Result<()> {
     }));
 
     let cfg = AppConfig::load();
-    let power_pref = if cfg.prefer_igpu {
+    let prefer_igpu = cfg.prefer_igpu;
+    let power_pref = if prefer_igpu {
         eframe::wgpu::PowerPreference::LowPower
     } else {
         eframe::wgpu::PowerPreference::None
@@ -37,6 +38,43 @@ fn main() -> eframe::Result<()> {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
         create_new.power_preference = power_pref;
+        // Include GL fallback alongside primary backends so Windows has an alpha-capable swapchain.
+        create_new.instance_descriptor.backends = eframe::wgpu::Backends::PRIMARY
+            | eframe::wgpu::Backends::GL;
+        create_new.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
+            use eframe::wgpu::{Backend, CompositeAlphaMode, DeviceType};
+
+            let best = adapters
+                .iter()
+                .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
+                .max_by_key(|a| {
+                    let info = a.get_info();
+                    let supports_alpha = surface.is_some_and(|s| {
+                        let modes = s.get_capabilities(a).alpha_modes;
+                        modes.contains(&CompositeAlphaMode::PreMultiplied)
+                            || modes.contains(&CompositeAlphaMode::PostMultiplied)
+                    });
+                    let mut score = 0i32;
+                    if supports_alpha {
+                        score += 100;
+                    }
+                    if prefer_igpu && info.device_type == DeviceType::IntegratedGpu {
+                        score += 20;
+                    } else if !prefer_igpu && info.device_type == DeviceType::DiscreteGpu {
+                        score += 20;
+                    }
+                    match info.backend {
+                        Backend::Vulkan => score += 5,
+                        Backend::Dx12 => score += 3,
+                        Backend::Gl => score += 2,
+                        _ => {}
+                    }
+                    score
+                })
+                .cloned();
+
+            best.ok_or_else(|| "No compatible GPU adapter found".to_string())
+        }));
     }
 
     let mut viewport = egui::ViewportBuilder::default()
