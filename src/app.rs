@@ -1558,18 +1558,22 @@ impl PngTuberApp {
             });
 
         ui.add_space(8.0);
-        let obs_btn = egui::Button::new(
-            RichText::new("OBS Mode (Tab)")
-                .size(12.5)
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(ACCENT)
-        .corner_radius(CornerRadius::same(10))
-        .min_size(Vec2::new(ui.available_width(), 34.0));
-        if ui.add(obs_btn).clicked() {
-            self.hide_ui = true;
-        }
+        ui.horizontal(|ui| {
+            let obs_btn = egui::Button::new(
+                RichText::new("OBS Mode (Tab)")
+                    .size(12.5)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(ACCENT)
+            .corner_radius(CornerRadius::same(10));
+            if ui
+                .add_sized([ui.available_width(), 34.0], obs_btn)
+                .clicked()
+            {
+                self.hide_ui = true;
+            }
+        });
     }
 
     fn draw_modern_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
