@@ -104,10 +104,10 @@ jobs:
           Set-Content -Path "Cargo.toml" -Value $updated -NoNewline
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
