@@ -1852,27 +1852,15 @@ impl PngTuberApp {
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Channel").size(12.0).color(TEXT_PRIMARY));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if seg_pill(
-                            ui,
-                            "Beta",
-                            self.config.update_channel == UpdateChannel::Beta,
-                        ) {
-                            self.config.update_channel = UpdateChannel::Beta;
-                            changed = true;
-                        }
-                        if seg_pill(
-                            ui,
-                            "Stable",
-                            self.config.update_channel == UpdateChannel::Stable,
-                        ) {
-                            self.config.update_channel = UpdateChannel::Stable;
-                            changed = true;
-                        }
-                    });
-                });
+                let mut beta_enabled = self.config.update_channel == UpdateChannel::Beta;
+                if toggle_row(ui, "Beta updates", &mut beta_enabled) {
+                    self.config.update_channel = if beta_enabled {
+                        UpdateChannel::Beta
+                    } else {
+                        UpdateChannel::Stable
+                    };
+                    changed = true;
+                }
                 ui.add_space(4.0);
                 changed |= toggle_row(
                     ui,
