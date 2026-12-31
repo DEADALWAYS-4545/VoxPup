@@ -2,6 +2,13 @@
 
 A lightweight native Rust PNGTuber app inspired by **Fugi Reactive Images** that reacts in real time to your microphone and lets you swap and customize your avatar images and animated GIFs directly inside the app.
 
+## Download & Install (Windows)
+
+- **Latest Stable Installer:** [VoxPup-Setup.exe](https://github.com/DEADALWAYS-4545/VoxPup/releases/latest/download/VoxPup-Setup.exe)
+- **All Releases (Stable & Beta):** [GitHub Releases](https://github.com/DEADALWAYS-4545/VoxPup/releases)
+
+The installer preserves your settings and avatars across updates and repairs.
+
 ## Features
 
 - **Editable Fugi-style Image Slots** (`Images` tab)
