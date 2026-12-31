@@ -100,7 +100,8 @@ jobs:
         run: |
           $version = "${{ steps.meta.outputs.version }}"
           $content = Get-Content -Path "Cargo.toml" -Raw
-          $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
+          $rx = [regex]::new('(?m)^version\s*=\s*"[^"]+"')
+          $updated = $rx.Replace($content, "version = `"$version`"", 1)
           Set-Content -Path "Cargo.toml" -Value $updated -NoNewline
 
       - name: Run unit tests

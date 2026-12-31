@@ -37,7 +37,7 @@ UninstallDisplayName=VoxPup
 UninstallDisplayIcon={app}\voxpup.exe
 VersionInfoVersion={#MyAppFileVersion}
 VersionInfoProductName=VoxPup
-VersionInfoProductVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppFileVersion}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
