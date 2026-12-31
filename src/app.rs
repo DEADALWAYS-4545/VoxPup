@@ -1319,12 +1319,12 @@ impl PngTuberApp {
         };
         painter.image(tex.id(), avatar_rect, uv, tint);
 
-        // In-app muted icon (clean coral-red mic with slash, placed bottom-left like requested)
+        // In-app muted icon (clean coral-red mic with slash, tucked at bottom-left edge of the avatar)
         if self.config.muted && self.config.show_mute_icon {
-            let icon_r = (draw_w.min(draw_h) * 0.145).clamp(24.0, 62.0);
+            let icon_r = (draw_w.min(draw_h) * 0.135).clamp(22.0, 56.0);
             let icon_center = Pos2::new(
-                avatar_rect.left() + icon_r * 0.55,
-                avatar_rect.bottom() - icon_r * 1.15,
+                avatar_rect.left() + avatar_rect.width() * 0.28,
+                avatar_rect.bottom() - icon_r * 0.82,
             );
             draw_mute_badge(&painter, icon_center, icon_r);
         }
