@@ -26,6 +26,11 @@ A lightweight native Rust PNGTuber app inspired by **Fugi Reactive Images** that
   - Press `Tab` (or click **OBS Mode**) to hide all controls for clean capture; press `Tab` / `Esc` or double-click the stage to bring controls back
 - **Auto-saved Settings**
   - Persisted automatically to `%APPDATA%\voxpup\voxpup\config\config.json`
+- **Auto-Updater & Release Pipeline**
+  - Built-in GitHub Releases updater with **Stable** and **Beta** channels (`Updates` section in the panel)
+  - Optional auto-check on startup, release notes preview, **SHA-256** verification, and silent **Update & Restart**
+  - Diagnostics logged to `%LOCALAPPDATA%\VoxPup\update.log`
+  - Windows installer built with Inno Setup 6 (**Install**, **Update**, **Repair**, and **Uninstall** while keeping your settings)
 
 ## Build & Run
 
@@ -38,4 +43,24 @@ Or run the already-compiled executable:
 
 ```powershell
 .\target\release\voxpup.exe
+```
+
+## Build Windows Installer
+
+Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+
+```powershell
+.\scripts\build-installer.ps1
+```
+
+Outputs are written to `dist/` (`VoxPup-Setup-<version>.exe`, `VoxPup-Setup.exe`, and `.sha256`).
+
+## Releases (GitHub Actions)
+
+- Pushing to `main` automatically builds and publishes a **Beta** pre-release (`vX.Y.(Z+1)-beta.<run>`).
+- Pushing a version tag (`vX.Y.Z`) builds and publishes a **Stable** release:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
 ```
