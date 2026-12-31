@@ -102,6 +102,7 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub prefer_igpu: bool,
     pub onboarding_done: bool,
+    pub close_to_tray: bool,
 
     // Updates
     pub update_channel: UpdateChannel,
@@ -147,6 +148,7 @@ impl Default for AppConfig {
             always_on_top: false,
             prefer_igpu: false,
             onboarding_done: false,
+            close_to_tray: true,
 
             update_channel: UpdateChannel::Stable,
             auto_check_updates: true,

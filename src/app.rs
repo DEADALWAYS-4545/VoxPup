@@ -1,6 +1,7 @@
 use crate::audio::AudioCapture;
 use crate::avatar::{generate_default_avatar, load_image_frames, AvatarSlot, LoadedFrame};
 use crate::config::{AppConfig, BgMode, MaskMode, UpdateChannel};
+use crate::tray::{TrayAction, TrayState};
 use crate::updater::{self, UpdateInfo};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText,
@@ -219,6 +220,14 @@ impl SlotState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    Avatar,
+    Mic,
+    Stage,
+    App,
+}
+
 enum UpdateState {
     Idle,
     Checking,
@@ -283,6 +292,12 @@ pub struct PngTuberApp {
     update_state: UpdateState,
     update_dismissed: bool,
     update_rx: Option<Receiver<UpdateEvent>>,
+
+    // UI tabs & system tray
+    active_tab: EditorTab,
+    tray: Option<TrayState>,
+    hidden_to_tray: bool,
+    allow_quit: bool,
 }
 
 impl PngTuberApp {
@@ -320,6 +335,7 @@ impl PngTuberApp {
         let show_onboarding = !config.onboarding_done;
         let auto_check = config.auto_check_updates;
         let update_channel = config.update_channel;
+        let tray = TrayState::new(config.muted);
 
         let mut app = Self {
             config,
@@ -353,6 +369,10 @@ impl PngTuberApp {
             update_state: UpdateState::Idle,
             update_dismissed: false,
             update_rx: None,
+            active_tab: EditorTab::Avatar,
+            tray,
+            hidden_to_tray: false,
+            allow_quit: false,
         };
 
         if auto_check {
@@ -1482,6 +1502,9 @@ impl PngTuberApp {
                 if ui.add(btn).clicked() {
                     self.config.muted = !self.config.muted;
                     self.audio.set_muted(self.config.muted);
+                    if let Some(ref tray) = self.tray {
+                        tray.set_muted_label(self.config.muted);
+                    }
                     self.mark_dirty();
                 }
             });
@@ -1491,488 +1514,531 @@ impl PngTuberApp {
 
         self.draw_update_banner(ctx, ui);
 
+        // Clean 4-tab bar so the panel never feels crowded
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let tab_w = ((ui.available_width() - 18.0) / 4.0).max(54.0);
+            for (tab, label) in [
+                (EditorTab::Avatar, "Avatar"),
+                (EditorTab::Mic, "Mic"),
+                (EditorTab::Stage, "Stage"),
+                (EditorTab::App, "App"),
+            ] {
+                let selected = self.active_tab == tab;
+                let btn = egui::Button::new(
+                    RichText::new(label).size(11.5).strong().color(if selected {
+                        Color32::WHITE
+                    } else {
+                        TEXT_MUTED
+                    }),
+                )
+                .fill(if selected { ACCENT } else { BG_CARD })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if selected { ACCENT } else { BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(9))
+                .min_size(Vec2::new(tab_w, 28.0));
+                if ui.add(btn).clicked() {
+                    self.active_tab = tab;
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Reserve space for the sticky footer button
+        let footer_h = 46.0;
+        let scroll_h = (ui.available_height() - footer_h).max(120.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
+            .max_height(scroll_h)
             .show(ui, |ui| {
                 self.draw_modern_controls(ctx, ui);
             });
+
+        ui.add_space(8.0);
+        let obs_btn = egui::Button::new(
+            RichText::new("OBS Mode (Tab)")
+                .size(12.5)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(ACCENT)
+        .corner_radius(CornerRadius::same(10))
+        .min_size(Vec2::new(ui.available_width(), 34.0));
+        if ui.add(obs_btn).clicked() {
+            self.hide_ui = true;
+        }
     }
 
     fn draw_modern_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let mut changed = false;
         let is_dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
-        // ── AVATAR ─────────────────────────────────────────────
-        section_header(ui, "AVATAR");
-        self.draw_slot_card(ctx, ui, AvatarSlot::Idle, is_dragging);
-        self.draw_slot_card(ctx, ui, AvatarSlot::Speaking, is_dragging);
+        match self.active_tab {
+            EditorTab::Avatar => {
+                section_header(ui, "CORE FRAMES");
+                self.draw_slot_card(ctx, ui, AvatarSlot::Idle, is_dragging);
+                self.draw_slot_card(ctx, ui, AvatarSlot::Speaking, is_dragging);
 
-        egui::CollapsingHeader::new(
-            RichText::new("Blink frames (optional)")
-                .size(12.0)
-                .color(TEXT_MUTED),
-        )
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            self.draw_slot_card(ctx, ui, AvatarSlot::IdleBlink, is_dragging);
-            self.draw_slot_card(ctx, ui, AvatarSlot::SpeakingBlink, is_dragging);
-        });
-
-        ui.add_space(12.0);
-
-        // ── MICROPHONE ─────────────────────────────────────────
-        section_header(ui, "MICROPHONE");
-        card_frame().show(ui, |ui| {
-            if let Some(ref err) = self.audio.status_error {
-                ui.label(RichText::new(err).size(11.5).color(ACCENT_RED));
-                ui.add_space(4.0);
-            }
-
-            let selected_label = self
-                .audio
-                .current_device
-                .clone()
-                .unwrap_or_else(|| "System Default".to_string());
-
-            let mut pick_device: Option<Option<String>> = None;
-            egui::ComboBox::from_id_salt("mic_device_combo")
-                .width(ui.available_width())
-                .selected_text(selected_label)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.config.selected_device.is_none(), "System Default")
-                        .clicked()
-                    {
-                        pick_device = Some(None);
-                    }
-                    for dev in &self.audio.available_devices {
-                        let is_sel = self.config.selected_device.as_deref() == Some(dev.as_str());
-                        if ui.selectable_label(is_sel, dev).clicked() {
-                            pick_device = Some(Some(dev.clone()));
-                        }
-                    }
-                });
-
-            if let Some(new_dev) = pick_device {
-                self.config.selected_device = new_dev;
-                self.audio
-                    .start_device(self.config.selected_device.as_deref());
-                changed = true;
-            }
-
-            ui.add_space(8.0);
-
-            let bar_size = Vec2::new(ui.available_width(), 12.0);
-            let (bar_rect, _) = ui.allocate_exact_size(bar_size, Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(bar_rect, CornerRadius::same(6), BG_STAGE);
-            let fill_w = bar_rect.width() * self.smoothed_level.clamp(0.0, 1.0);
-            if fill_w > 1.0 {
-                let col = if self.is_speaking {
-                    ACCENT_GREEN
-                } else {
-                    ACCENT
-                };
-                painter.rect_filled(
-                    Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
-                    CornerRadius::same(6),
-                    col,
-                );
-            }
-            let thresh_x =
-                bar_rect.left() + bar_rect.width() * self.config.threshold.clamp(0.0, 1.0);
-            painter.line_segment(
-                [
-                    Pos2::new(thresh_x, bar_rect.top() - 2.0),
-                    Pos2::new(thresh_x, bar_rect.bottom() + 2.0),
-                ],
-                Stroke::new(2.5_f32, ACCENT_AMBER),
-            );
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Threshold").size(12.0).color(TEXT_MUTED));
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.threshold, 0.01..=0.90)
-                            .show_value(false),
+                ui.add_space(8.0);
+                card_frame().show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        RichText::new("Blink frames (optional)")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
                     )
-                    .changed();
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let test_btn = egui::Button::new(
-                    RichText::new("Hold to Test")
-                        .size(12.0)
-                        .color(Color32::WHITE),
-                )
-                .fill(if self.test_speak_held {
-                    ACCENT_GREEN
-                } else {
-                    BG_CONTROL
-                })
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(104.0, 26.0));
-                self.test_speak_held = ui.add(test_btn).is_pointer_button_down_on();
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Refresh").size(12.0))
-                            .fill(BG_CONTROL)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(72.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    self.audio.refresh_devices();
-                    self.toast("Refreshed mic list");
-                }
-            });
-
-            ui.add_space(2.0);
-            egui::CollapsingHeader::new(
-                RichText::new("More mic settings")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Gain").size(12.0).color(TEXT_MUTED));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.config.gain, 0.5..=8.0).suffix("x"))
-                        .changed();
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        self.draw_slot_card(ctx, ui, AvatarSlot::IdleBlink, is_dragging);
+                        self.draw_slot_card(ctx, ui, AvatarSlot::SpeakingBlink, is_dragging);
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Hold").size(12.0).color(TEXT_MUTED));
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.config.hold_ms, 50..=1000)
-                                .suffix(" ms"),
+            }
+            EditorTab::Mic => {
+                section_header(ui, "INPUT DEVICE");
+                card_frame().show(ui, |ui| {
+                    if let Some(ref err) = self.audio.status_error {
+                        ui.label(RichText::new(err).size(11.5).color(ACCENT_RED));
+                        ui.add_space(4.0);
+                    }
+
+                    let selected_label = self
+                        .audio
+                        .current_device
+                        .clone()
+                        .unwrap_or_else(|| "System Default".to_string());
+
+                    let mut pick_device: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt("mic_device_combo")
+                        .width(ui.available_width())
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.config.selected_device.is_none(),
+                                    "System Default",
+                                )
+                                .clicked()
+                            {
+                                pick_device = Some(None);
+                            }
+                            for dev in &self.audio.available_devices {
+                                let is_sel =
+                                    self.config.selected_device.as_deref() == Some(dev.as_str());
+                                if ui.selectable_label(is_sel, dev).clicked() {
+                                    pick_device = Some(Some(dev.clone()));
+                                }
+                            }
+                        });
+
+                    if let Some(new_dev) = pick_device {
+                        self.config.selected_device = new_dev;
+                        self.audio
+                            .start_device(self.config.selected_device.as_deref());
+                        changed = true;
+                    }
+
+                    ui.add_space(10.0);
+
+                    let bar_size = Vec2::new(ui.available_width(), 14.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(bar_size, Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(bar_rect, CornerRadius::same(7), BG_STAGE);
+                    let fill_w = bar_rect.width() * self.smoothed_level.clamp(0.0, 1.0);
+                    if fill_w > 1.0 {
+                        let col = if self.is_speaking {
+                            ACCENT_GREEN
+                        } else {
+                            ACCENT
+                        };
+                        painter.rect_filled(
+                            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                            CornerRadius::same(7),
+                            col,
+                        );
+                    }
+                    let thresh_x = bar_rect.left()
+                        + bar_rect.width() * self.config.threshold.clamp(0.0, 1.0);
+                    painter.line_segment(
+                        [
+                            Pos2::new(thresh_x, bar_rect.top() - 2.0),
+                            Pos2::new(thresh_x, bar_rect.bottom() + 2.0),
+                        ],
+                        Stroke::new(2.5_f32, ACCENT_AMBER),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let test_btn = egui::Button::new(
+                            RichText::new("Hold to Test")
+                                .size(12.0)
+                                .color(Color32::WHITE),
                         )
-                        .changed();
-                });
-            });
-        });
+                        .fill(if self.test_speak_held {
+                            ACCENT_GREEN
+                        } else {
+                            BG_CONTROL
+                        })
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(108.0, 28.0));
+                        self.test_speak_held = ui.add(test_btn).is_pointer_button_down_on();
 
-        ui.add_space(12.0);
-
-        // ── EFFECTS ────────────────────────────────────────────
-        section_header(ui, "EFFECTS");
-        card_frame().show(ui, |ui| {
-            changed |= toggle_row(ui, "Dim when quiet", &mut self.config.dim_enabled);
-            if self.config.dim_enabled {
-                ui.add_space(2.0);
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.dim_inactive, 0.15..=1.0)
-                            .text("Brightness")
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                    )
-                    .changed();
-            }
-
-            ui.add_space(4.0);
-            let mut bounce_on = self.config.bounce_height > 0.0;
-            if toggle_row(ui, "Bounce on speak", &mut bounce_on) {
-                self.config.bounce_height = if bounce_on { 22.0 } else { 0.0 };
-                changed = true;
-            }
-            if bounce_on {
-                ui.add_space(2.0);
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.bounce_height, 4.0..=60.0)
-                            .text("Height")
-                            .suffix(" px"),
-                    )
-                    .changed();
-                changed |= toggle_row(ui, "Continuous bob", &mut self.config.speaking_bounce);
-            }
-
-            ui.add_space(4.0);
-            changed |= toggle_row(ui, "Speaking ring", &mut self.config.show_ring);
-            if self.config.show_ring {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Color").size(12.0).color(TEXT_MUTED));
-                    changed |= ui
-                        .color_edit_button_srgb(&mut self.config.ring_color)
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.config.ring_width, 2.0..=16.0)
-                                .suffix(" px"),
-                        )
-                        .changed();
-                });
-            }
-
-            ui.add_space(4.0);
-            if toggle_row(ui, "Auto blink", &mut self.config.blink_enabled) {
-                self.gc_unused_assets();
-                if self.config.blink_enabled {
-                    if self.idle_blink.is_none()
-                        && self
-                            .assets
-                            .get(&self.idle.asset_key)
-                            .is_some_and(|a| !a.is_custom)
-                    {
-                        Self::ensure_builtin(&mut self.assets, false, true);
-                    }
-                    if self.speaking_blink.is_none()
-                        && self
-                            .assets
-                            .get(&self.speaking.asset_key)
-                            .is_some_and(|a| !a.is_custom)
-                    {
-                        Self::ensure_builtin(&mut self.assets, true, true);
-                    }
-                    self.ensure_all_textures(ctx);
-                }
-                changed = true;
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // ── STAGE ──────────────────────────────────────────────
-        section_header(ui, "STAGE");
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Frame").size(11.5).color(TEXT_MUTED));
-            ui.add_space(2.0);
-            let old_mask = self.config.mask_mode;
-            ui.horizontal(|ui| {
-                for mode in [MaskMode::None, MaskMode::Rounded, MaskMode::Circle] {
-                    if seg_pill(ui, mode.label(), self.config.mask_mode == mode) {
-                        self.config.mask_mode = mode;
-                        changed = true;
-                    }
-                }
-            });
-            if self.config.mask_mode != old_mask || self.applied_mask != self.config.mask_mode {
-                self.rebuild_all_masks();
-                self.ensure_all_textures(ctx);
-            }
-
-            ui.add_space(8.0);
-            ui.label(RichText::new("Background").size(11.5).color(TEXT_MUTED));
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                for mode in [
-                    BgMode::Dark,
-                    BgMode::Transparent,
-                    BgMode::GreenScreen,
-                    BgMode::BlueScreen,
-                    BgMode::MagentaScreen,
-                    BgMode::Custom,
-                ] {
-                    if seg_pill(ui, mode.label(), self.config.bg_mode == mode) {
-                        self.config.bg_mode = mode;
-                        changed = true;
-                    }
-                }
-            });
-            if self.config.bg_mode == BgMode::Custom {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Pick color").size(12.0).color(TEXT_MUTED));
-                    changed |= ui
-                        .color_edit_button_srgb(&mut self.config.custom_bg_color)
-                        .changed();
-                });
-            }
-
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(
-                RichText::new("Size & position")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.speaking_scale, 1.0..=1.30)
-                            .text("Talk zoom")
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.config.avatar_scale, 0.4..=1.8)
-                            .text("Scale")
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                    )
-                    .changed();
-                ui.horizontal(|ui| {
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.config.offset_x).prefix("X "))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.config.offset_y).prefix("Y "))
-                        .changed();
-                    if ui.small_button("Center").clicked() {
-                        self.config.offset_x = 0.0;
-                        self.config.offset_y = 0.0;
-                        changed = true;
-                    }
-                });
-                changed |= toggle_row(ui, "Flip horizontal", &mut self.config.flip_x);
-            });
-
-            ui.add_space(6.0);
-            if toggle_row(ui, "Always on top", &mut self.config.always_on_top) {
-                let level = if self.config.always_on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                };
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
-                changed = true;
-            }
-
-            ui.add_space(4.0);
-            let mut desired_igpu = self.config.prefer_igpu;
-            if toggle_row(ui, "Prefer iGPU (restart)", &mut desired_igpu) {
-                // Don't apply or persist until the user confirms Restart Now.
-                self.pending_prefer_igpu = Some(desired_igpu);
-            }
-        });
-
-        ui.add_space(8.0);
-
-        card_frame().show(ui, |ui| {
-            egui::CollapsingHeader::new(
-                RichText::new(format!("Updates  ·  v{}", updater::CURRENT_VERSION))
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                let mut beta_enabled = self.config.update_channel == UpdateChannel::Beta;
-                if toggle_row(ui, "Beta updates", &mut beta_enabled) {
-                    self.config.update_channel = if beta_enabled {
-                        UpdateChannel::Beta
-                    } else {
-                        UpdateChannel::Stable
-                    };
-                    changed = true;
-                }
-                ui.add_space(4.0);
-                changed |= toggle_row(
-                    ui,
-                    "Auto-check on startup",
-                    &mut self.config.auto_check_updates,
-                );
-                ui.add_space(6.0);
-
-                let busy = matches!(
-                    self.update_state,
-                    UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Applying(_)
-                );
-                ui.horizontal(|ui| {
-                    let check_label = match self.update_state {
-                        UpdateState::Checking => "Checking…",
-                        UpdateState::Downloading(_) => "Downloading…",
-                        UpdateState::Applying(_) => "Installing…",
-                        _ => "Check for Updates",
-                    };
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(
-                                RichText::new(check_label).size(11.5).color(TEXT_PRIMARY),
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Refresh").size(12.0))
+                                    .fill(BG_CONTROL)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(76.0, 28.0)),
                             )
-                            .fill(BG_CONTROL)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(136.0, 26.0)),
-                        )
-                        .clicked()
+                            .clicked()
+                        {
+                            self.audio.refresh_devices();
+                            self.toast("Refreshed mic list");
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                section_header(ui, "SENSITIVITY");
+                card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Threshold").size(12.0).color(TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.config.threshold, 0.01..=0.90)
+                                    .show_value(false),
+                            )
+                            .changed();
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Gain").size(12.0).color(TEXT_MUTED));
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.config.gain, 0.5..=8.0).suffix("x"))
+                            .changed();
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Hold").size(12.0).color(TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.config.hold_ms, 50..=1000)
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                    });
+                });
+            }
+            EditorTab::Stage => {
+                section_header(ui, "CANVAS");
+                card_frame().show(ui, |ui| {
+                    ui.label(RichText::new("Frame").size(11.5).color(TEXT_MUTED));
+                    ui.add_space(3.0);
+                    let old_mask = self.config.mask_mode;
+                    ui.horizontal(|ui| {
+                        for mode in [MaskMode::None, MaskMode::Rounded, MaskMode::Circle] {
+                            if seg_pill(ui, mode.label(), self.config.mask_mode == mode) {
+                                self.config.mask_mode = mode;
+                                changed = true;
+                            }
+                        }
+                    });
+                    if self.config.mask_mode != old_mask
+                        || self.applied_mask != self.config.mask_mode
                     {
-                        self.start_update_check(self.config.update_channel, true);
+                        self.rebuild_all_masks();
+                        self.ensure_all_textures(ctx);
                     }
 
-                    match &self.update_state {
-                        UpdateState::UpToDate => {
-                            ui.label(RichText::new("Up to date").size(11.0).color(ACCENT_GREEN));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Background").size(11.5).color(TEXT_MUTED));
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in [
+                            BgMode::Dark,
+                            BgMode::Transparent,
+                            BgMode::GreenScreen,
+                            BgMode::BlueScreen,
+                            BgMode::MagentaScreen,
+                            BgMode::Custom,
+                        ] {
+                            if seg_pill(ui, mode.label(), self.config.bg_mode == mode) {
+                                self.config.bg_mode = mode;
+                                changed = true;
+                            }
                         }
-                        UpdateState::Available(info) => {
-                            ui.label(
-                                RichText::new(format!("v{} available", info.version))
-                                    .size(11.0)
-                                    .color(ACCENT_AMBER),
-                            );
-                        }
-                        UpdateState::Error(err) => {
-                            ui.label(RichText::new("Check failed").size(11.0).color(ACCENT_RED))
-                                .on_hover_text(err);
-                        }
-                        _ => {}
+                    });
+                    if self.config.bg_mode == BgMode::Custom {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Pick color").size(12.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .color_edit_button_srgb(&mut self.config.custom_bg_color)
+                                .changed();
+                        });
                     }
                 });
-            });
-        });
 
-        ui.add_space(10.0);
+                ui.add_space(10.0);
+                section_header(ui, "EFFECTS");
+                card_frame().show(ui, |ui| {
+                    changed |= toggle_row(ui, "Dim when quiet", &mut self.config.dim_enabled);
+                    if self.config.dim_enabled {
+                        ui.add_space(2.0);
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.config.dim_inactive, 0.15..=1.0)
+                                    .text("Brightness")
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            )
+                            .changed();
+                    }
 
-        ui.horizontal(|ui| {
-            let obs_btn = egui::Button::new(
-                RichText::new("OBS Mode (Tab)")
-                    .size(12.5)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(ACCENT)
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(ui.available_width(), 34.0));
-            if ui.add(obs_btn).clicked() {
-                self.hide_ui = true;
+                    ui.add_space(4.0);
+                    let mut bounce_on = self.config.bounce_height > 0.0;
+                    if toggle_row(ui, "Bounce on speak", &mut bounce_on) {
+                        self.config.bounce_height = if bounce_on { 22.0 } else { 0.0 };
+                        changed = true;
+                    }
+                    if bounce_on {
+                        ui.add_space(2.0);
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.config.bounce_height, 4.0..=60.0)
+                                    .text("Height")
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                        changed |=
+                            toggle_row(ui, "Continuous bob", &mut self.config.speaking_bounce);
+                    }
+
+                    ui.add_space(4.0);
+                    changed |= toggle_row(ui, "Speaking ring", &mut self.config.show_ring);
+                    if self.config.show_ring {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Color").size(12.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .color_edit_button_srgb(&mut self.config.ring_color)
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.config.ring_width, 2.0..=16.0)
+                                        .suffix(" px"),
+                                )
+                                .changed();
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    if toggle_row(ui, "Auto blink", &mut self.config.blink_enabled) {
+                        self.gc_unused_assets();
+                        if self.config.blink_enabled {
+                            if self.idle_blink.is_none()
+                                && self
+                                    .assets
+                                    .get(&self.idle.asset_key)
+                                    .is_some_and(|a| !a.is_custom)
+                            {
+                                Self::ensure_builtin(&mut self.assets, false, true);
+                            }
+                            if self.speaking_blink.is_none()
+                                && self
+                                    .assets
+                                    .get(&self.speaking.asset_key)
+                                    .is_some_and(|a| !a.is_custom)
+                            {
+                                Self::ensure_builtin(&mut self.assets, true, true);
+                            }
+                            self.ensure_all_textures(ctx);
+                        }
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                section_header(ui, "SIZE & POSITION");
+                card_frame().show(ui, |ui| {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.speaking_scale, 1.0..=1.30)
+                                .text("Talk zoom")
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed();
+                    ui.add_space(2.0);
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.avatar_scale, 0.4..=1.8)
+                                .text("Scale")
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut self.config.offset_x).prefix("X "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut self.config.offset_y).prefix("Y "))
+                            .changed();
+                        if ui.small_button("Center").clicked() {
+                            self.config.offset_x = 0.0;
+                            self.config.offset_y = 0.0;
+                            changed = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    changed |= toggle_row(ui, "Flip horizontal", &mut self.config.flip_x);
+                });
             }
-        });
+            EditorTab::App => {
+                section_header(ui, "WINDOW & SYSTEM");
+                card_frame().show(ui, |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        "Close to system tray",
+                        &mut self.config.close_to_tray,
+                    );
+                    ui.add_space(4.0);
+                    if toggle_row(ui, "Always on top", &mut self.config.always_on_top) {
+                        let level = if self.config.always_on_top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        };
+                        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    let mut desired_igpu = self.config.prefer_igpu;
+                    if toggle_row(ui, "Prefer iGPU (restart)", &mut desired_igpu) {
+                        self.pending_prefer_igpu = Some(desired_igpu);
+                    }
+                });
+
+                ui.add_space(10.0);
+                section_header(ui, &format!("UPDATES  ·  v{}", updater::CURRENT_VERSION));
+                card_frame().show(ui, |ui| {
+                    let mut beta_enabled = self.config.update_channel == UpdateChannel::Beta;
+                    if toggle_row(ui, "Beta updates", &mut beta_enabled) {
+                        self.config.update_channel = if beta_enabled {
+                            UpdateChannel::Beta
+                        } else {
+                            UpdateChannel::Stable
+                        };
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    changed |= toggle_row(
+                        ui,
+                        "Auto-check on startup",
+                        &mut self.config.auto_check_updates,
+                    );
+                    ui.add_space(8.0);
+
+                    let busy = matches!(
+                        self.update_state,
+                        UpdateState::Checking
+                            | UpdateState::Downloading(_)
+                            | UpdateState::Applying(_)
+                    );
+                    ui.horizontal(|ui| {
+                        let check_label = match self.update_state {
+                            UpdateState::Checking => "Checking…",
+                            UpdateState::Downloading(_) => "Downloading…",
+                            UpdateState::Applying(_) => "Installing…",
+                            _ => "Check for Updates",
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    RichText::new(check_label).size(11.5).color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_CONTROL)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(136.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            self.start_update_check(self.config.update_channel, true);
+                        }
+
+                        match &self.update_state {
+                            UpdateState::UpToDate => {
+                                ui.label(
+                                    RichText::new("Up to date").size(11.0).color(ACCENT_GREEN),
+                                );
+                            }
+                            UpdateState::Available(info) => {
+                                ui.label(
+                                    RichText::new(format!("v{} available", info.version))
+                                        .size(11.0)
+                                        .color(ACCENT_AMBER),
+                                );
+                            }
+                            UpdateState::Error(err) => {
+                                ui.label(
+                                    RichText::new("Check failed").size(11.0).color(ACCENT_RED),
+                                )
+                                .on_hover_text(err);
+                            }
+                            _ => {}
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let half_w = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+                    let guide_btn = egui::Button::new(
+                        RichText::new("Guide").size(12.0).color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(Vec2::new(half_w, 30.0));
+                    if ui.add(guide_btn).clicked() {
+                        self.onboarding_step = 0;
+                        self.show_onboarding = true;
+                    }
+
+                    let reset_btn =
+                        egui::Button::new(RichText::new("Reset").size(12.0).color(TEXT_MUTED))
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(Vec2::new(ui.available_width(), 30.0));
+                    if ui.add(reset_btn).clicked() {
+                        self.config = AppConfig::default();
+                        self.config.onboarding_done = true;
+                        self.pending_prefer_igpu = None;
+                        self.audio.set_muted(false);
+                        self.audio.start_device(None);
+                        if let Some(ref tray) = self.tray {
+                            tray.set_muted_label(false);
+                        }
+                        self.reset_slot(ctx, AvatarSlot::Idle);
+                        self.reset_slot(ctx, AvatarSlot::Speaking);
+                        self.reset_slot(ctx, AvatarSlot::IdleBlink);
+                        self.reset_slot(ctx, AvatarSlot::SpeakingBlink);
+                        self.rebuild_all_masks();
+                        self.ensure_all_textures(ctx);
+                        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                            egui::WindowLevel::Normal,
+                        ));
+                        changed = true;
+                        self.toast("Reset all settings");
+                    }
+                });
+            }
+        }
 
         ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            let half_w = ((ui.available_width() - 8.0) / 2.0).max(80.0);
-            let guide_btn = egui::Button::new(
-                RichText::new("Guide").size(12.0).color(TEXT_PRIMARY),
-            )
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(9))
-            .min_size(Vec2::new(half_w, 30.0));
-            if ui.add(guide_btn).clicked() {
-                self.onboarding_step = 0;
-                self.show_onboarding = true;
-            }
-
-            let reset_btn = egui::Button::new(RichText::new("Reset").size(12.0).color(TEXT_MUTED))
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(9))
-                .min_size(Vec2::new(ui.available_width(), 30.0));
-            if ui.add(reset_btn).clicked() {
-                self.config = AppConfig::default();
-                self.config.onboarding_done = true;
-                self.pending_prefer_igpu = None;
-                self.audio.set_muted(false);
-                self.audio.start_device(None);
-                self.reset_slot(ctx, AvatarSlot::Idle);
-                self.reset_slot(ctx, AvatarSlot::Speaking);
-                self.reset_slot(ctx, AvatarSlot::IdleBlink);
-                self.reset_slot(ctx, AvatarSlot::SpeakingBlink);
-                self.rebuild_all_masks();
-                self.ensure_all_textures(ctx);
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                changed = true;
-                self.toast("Reset all settings");
-            }
-        });
-
-        ui.add_space(8.0);
 
         if changed {
             self.mark_dirty();
@@ -2140,6 +2206,53 @@ impl eframe::App for PngTuberApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept window close -> minimize to system tray when enabled
+        if self.config.close_to_tray
+            && self.tray.is_some()
+            && !self.allow_quit
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+        }
+
+        // Handle system tray menu & click actions
+        let tray_actions = self
+            .tray
+            .as_ref()
+            .map(|t| t.poll_events())
+            .unwrap_or_default();
+        for action in tray_actions {
+            match action {
+                TrayAction::Show => {
+                    self.hidden_to_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::ToggleMute => {
+                    self.config.muted = !self.config.muted;
+                    self.audio.set_muted(self.config.muted);
+                    if let Some(ref tray) = self.tray {
+                        tray.set_muted_label(self.config.muted);
+                    }
+                    self.mark_dirty();
+                }
+                TrayAction::ToggleObs => {
+                    self.hidden_to_tray = false;
+                    self.hide_ui = !self.hide_ui;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::Quit => {
+                    self.allow_quit = true;
+                    let _ = self.config.save();
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+
         let toggle_obs = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
         if toggle_obs {
             self.hide_ui = !self.hide_ui;
