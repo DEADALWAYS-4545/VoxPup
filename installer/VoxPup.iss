@@ -33,6 +33,7 @@ OutputBaseFilename=VoxPup-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\voxpup.ico
 UninstallDisplayName=VoxPup
 UninstallDisplayIcon={app}\voxpup.exe
 VersionInfoVersion={#MyAppFileVersion}

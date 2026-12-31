@@ -39,14 +39,19 @@ fn main() -> eframe::Result<()> {
         create_new.power_preference = power_pref;
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("VoxPup")
+        .with_inner_size([1000.0, 680.0])
+        .with_min_inner_size([640.0, 420.0])
+        .with_transparent(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("VoxPup")
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([640.0, 420.0])
-            .with_transparent(true),
+        viewport,
         ..Default::default()
     };
 
@@ -55,4 +60,15 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(PngTuberApp::new(cc)))),
     )
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
