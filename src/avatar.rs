@@ -12,6 +12,7 @@ pub enum AvatarSlot {
     Speaking,
     IdleBlink,
     SpeakingBlink,
+    Muted,
 }
 
 impl AvatarSlot {
@@ -21,6 +22,7 @@ impl AvatarSlot {
             AvatarSlot::Speaking => "Speaking",
             AvatarSlot::IdleBlink => "Idle Blink",
             AvatarSlot::SpeakingBlink => "Speaking Blink",
+            AvatarSlot::Muted => "Muted",
         }
     }
 }

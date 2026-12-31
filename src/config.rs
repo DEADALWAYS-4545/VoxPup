@@ -66,6 +66,7 @@ pub struct AppConfig {
     pub speaking_image: Option<String>,
     pub idle_blink_image: Option<String>,
     pub speaking_blink_image: Option<String>,
+    pub muted_image: Option<String>,
 
     // Audio settings
     pub selected_device: Option<String>,
@@ -73,6 +74,9 @@ pub struct AppConfig {
     pub gain: f32,
     pub hold_ms: u32,
     pub muted: bool,
+    pub show_mute_icon: bool,
+    pub dim_when_muted: bool,
+    pub mute_hotkey: Option<String>,
 
     // Fugi Reactive visual effects
     pub dim_enabled: bool,
@@ -116,12 +120,16 @@ impl Default for AppConfig {
             speaking_image: None,
             idle_blink_image: None,
             speaking_blink_image: None,
+            muted_image: None,
 
             selected_device: None,
             threshold: 0.08,
             gain: 2.5,
             hold_ms: 220,
             muted: false,
+            show_mute_icon: true,
+            dim_when_muted: true,
+            mute_hotkey: None,
 
             // Classic Fugi Reactive feel
             dim_enabled: true,

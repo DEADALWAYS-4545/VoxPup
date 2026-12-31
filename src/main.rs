@@ -14,6 +14,7 @@ mod app;
 mod audio;
 mod avatar;
 mod config;
+mod hotkey;
 mod tray;
 mod updater;
 

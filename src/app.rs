@@ -1,6 +1,7 @@
 use crate::audio::AudioCapture;
 use crate::avatar::{generate_default_avatar, load_image_frames, AvatarSlot, LoadedFrame};
 use crate::config::{AppConfig, BgMode, MaskMode, UpdateChannel};
+use crate::hotkey::GlobalHotkey;
 use crate::tray::{TrayAction, TrayState};
 use crate::updater::{self, UpdateInfo};
 use egui::{
@@ -261,6 +262,7 @@ pub struct PngTuberApp {
     speaking: SlotState,
     idle_blink: Option<SlotState>,
     speaking_blink: Option<SlotState>,
+    muted_slot: Option<SlotState>,
     applied_mask: MaskMode,
 
     // Reactive state
@@ -298,6 +300,10 @@ pub struct PngTuberApp {
     tray: Option<TrayState>,
     hidden_to_tray: bool,
     allow_quit: bool,
+
+    // Global mute hotkey (Discord / Stream Deck style)
+    hotkey: GlobalHotkey,
+    recording_hotkey: bool,
 }
 
 impl PngTuberApp {
@@ -324,6 +330,11 @@ impl PngTuberApp {
             .as_deref()
             .and_then(|p| Self::load_path_into_pool(&mut assets, p))
             .map(SlotState::new);
+        let muted_slot = config
+            .muted_image
+            .as_deref()
+            .and_then(|p| Self::load_path_into_pool(&mut assets, p))
+            .map(SlotState::new);
 
         let now = Instant::now();
         let next_blink_at = now + Duration::from_secs_f32(config.blink_interval_s.max(1.0));
@@ -336,6 +347,7 @@ impl PngTuberApp {
         let auto_check = config.auto_check_updates;
         let update_channel = config.update_channel;
         let tray = TrayState::new(config.muted, ctx.clone());
+        let hotkey = GlobalHotkey::new(config.mute_hotkey.as_deref(), ctx.clone());
 
         let mut app = Self {
             config,
@@ -346,6 +358,7 @@ impl PngTuberApp {
             speaking: SlotState::new(speaking_key),
             idle_blink,
             speaking_blink,
+            muted_slot,
             applied_mask: mask,
             smoothed_level: 0.0,
             is_speaking: false,
@@ -373,6 +386,8 @@ impl PngTuberApp {
             tray,
             hidden_to_tray: false,
             allow_quit: false,
+            hotkey,
+            recording_hotkey: false,
         };
 
         if auto_check {
@@ -662,6 +677,9 @@ impl PngTuberApp {
             live.insert(s.asset_key.clone());
         }
         if let Some(ref s) = self.speaking_blink {
+            live.insert(s.asset_key.clone());
+        }
+        if let Some(ref s) = self.muted_slot {
             live.insert(s.asset_key.clone());
         }
         // Keep built-in blink fallback only if corresponding main slot is built-in and blink is enabled
@@ -955,6 +973,10 @@ impl PngTuberApp {
                         self.speaking_blink = Some(SlotState::new(key));
                         self.config.speaking_blink_image = Some(path_str);
                     }
+                    AvatarSlot::Muted => {
+                        self.muted_slot = Some(SlotState::new(key));
+                        self.config.muted_image = Some(path_str);
+                    }
                 }
                 self.gc_unused_assets();
                 self.ensure_all_textures(ctx);
@@ -991,6 +1013,10 @@ impl PngTuberApp {
                 self.speaking_blink = None;
                 self.config.speaking_blink_image = None;
             }
+            AvatarSlot::Muted => {
+                self.muted_slot = None;
+                self.config.muted_image = None;
+            }
         }
         self.gc_unused_assets();
         self.ensure_all_textures(ctx);
@@ -1019,6 +1045,9 @@ impl PngTuberApp {
             s.advance(&self.assets, dt_dur);
         }
         if let Some(ref mut s) = self.speaking_blink {
+            s.advance(&self.assets, dt_dur);
+        }
+        if let Some(ref mut s) = self.muted_slot {
             s.advance(&self.assets, dt_dur);
         }
 
@@ -1096,6 +1125,13 @@ impl PngTuberApp {
     }
 
     fn current_stage_texture(&self) -> Option<&TextureHandle> {
+        if self.config.muted {
+            if let Some(ref m) = self.muted_slot {
+                if let Some(tex) = m.stage_tex(&self.assets) {
+                    return Some(tex);
+                }
+            }
+        }
         if self.is_speaking {
             if self.is_blinking && self.config.blink_enabled {
                 if let Some(ref b) = self.speaking_blink {
@@ -1219,7 +1255,13 @@ impl PngTuberApp {
         );
         let avatar_rect = Rect::from_center_size(center, Vec2::new(draw_w, draw_h));
 
-        let brightness = if self.config.dim_enabled {
+        let brightness = if self.config.muted {
+            if self.config.dim_when_muted {
+                self.config.dim_inactive
+            } else {
+                1.0
+            }
+        } else if self.config.dim_enabled {
             self.config.dim_inactive + (1.0 - self.config.dim_inactive) * self.speak_blend
         } else {
             1.0
@@ -1276,6 +1318,16 @@ impl PngTuberApp {
             Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0))
         };
         painter.image(tex.id(), avatar_rect, uv, tint);
+
+        // In-app muted icon badge (Discord-style red mic with slash)
+        if self.config.muted && self.config.show_mute_icon {
+            let badge_r = (draw_w.min(draw_h) * 0.115).clamp(18.0, 42.0);
+            let badge_center = Pos2::new(
+                avatar_rect.right() - badge_r * 0.95,
+                avatar_rect.bottom() - badge_r * 0.95,
+            );
+            draw_mute_badge(&painter, badge_center, badge_r);
+        }
 
         let stage_resp = ui.interact(rect, ui.id().with("stage_interact"), Sense::click());
         if self.hide_ui && stage_resp.double_clicked() {
@@ -1589,13 +1641,14 @@ impl PngTuberApp {
                 ui.add_space(8.0);
                 card_frame().show(ui, |ui| {
                     egui::CollapsingHeader::new(
-                        RichText::new("Blink frames (optional)")
+                        RichText::new("Blink & muted frames (optional)")
                             .size(12.0)
                             .color(TEXT_MUTED),
                     )
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.add_space(4.0);
+                        self.draw_slot_card(ctx, ui, AvatarSlot::Muted, is_dragging);
                         self.draw_slot_card(ctx, ui, AvatarSlot::IdleBlink, is_dragging);
                         self.draw_slot_card(ctx, ui, AvatarSlot::SpeakingBlink, is_dragging);
                     });
@@ -1734,6 +1787,76 @@ impl PngTuberApp {
                             )
                             .changed();
                     });
+                });
+
+                ui.add_space(10.0);
+                section_header(ui, "MUTE & KEYBIND");
+                card_frame().show(ui, |ui| {
+                    changed |= toggle_row(ui, "Show mute icon", &mut self.config.show_mute_icon);
+                    ui.add_space(4.0);
+                    changed |= toggle_row(ui, "Dim when muted", &mut self.config.dim_when_muted);
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mute hotkey").size(12.0).color(TEXT_MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.config.mute_hotkey.is_some()
+                                && !self.recording_hotkey
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Clear").size(11.0).color(TEXT_MUTED),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(42.0, 24.0)),
+                                    )
+                                    .clicked()
+                            {
+                                self.config.mute_hotkey = None;
+                                let _ = self.hotkey.set(None);
+                                changed = true;
+                            }
+
+                            let btn_label = if self.recording_hotkey {
+                                "Press key…".to_string()
+                            } else {
+                                self.config
+                                    .mute_hotkey
+                                    .clone()
+                                    .unwrap_or_else(|| "Set keybind".to_string())
+                            };
+                            let btn_fill = if self.recording_hotkey {
+                                ACCENT
+                            } else {
+                                BG_CONTROL
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(btn_label).size(11.5).color(Color32::WHITE),
+                                    )
+                                    .fill(btn_fill)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(112.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                self.recording_hotkey = !self.recording_hotkey;
+                            }
+                        });
+                    });
+                    if let Some(ref err) = self.hotkey.last_error {
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(err).size(10.5).color(ACCENT_RED));
+                    } else {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Works globally & with Stream Deck")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
+                    }
                 });
             }
             EditorTab::Stage => {
@@ -2030,6 +2153,8 @@ impl PngTuberApp {
                         self.reset_slot(ctx, AvatarSlot::Speaking);
                         self.reset_slot(ctx, AvatarSlot::IdleBlink);
                         self.reset_slot(ctx, AvatarSlot::SpeakingBlink);
+                        self.reset_slot(ctx, AvatarSlot::Muted);
+                        let _ = self.hotkey.set(None);
                         self.rebuild_all_masks();
                         self.ensure_all_textures(ctx);
                         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
@@ -2088,6 +2213,18 @@ impl PngTuberApp {
                 None => (None, "Optional".to_string(), false, false),
             },
             AvatarSlot::SpeakingBlink => match self.speaking_blink {
+                Some(ref s) => {
+                    let a = self.assets.get(&s.asset_key);
+                    (
+                        s.preview_tex(&self.assets).map(|t| t.id()),
+                        a.map(|a| a.display_name.clone()).unwrap_or_default(),
+                        true,
+                        a.is_some_and(|a| a.is_animated()),
+                    )
+                }
+                None => (None, "Optional".to_string(), false, false),
+            },
+            AvatarSlot::Muted => match self.muted_slot {
                 Some(ref s) => {
                     let a = self.assets.get(&s.asset_key);
                     (
@@ -2210,6 +2347,36 @@ impl eframe::App for PngTuberApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Global mute / unmute hotkey (works even when unfocused, in OBS mode, or in tray)
+        if self.hotkey.take_triggered() {
+            self.config.muted = !self.config.muted;
+            self.audio.set_muted(self.config.muted);
+            if let Some(ref tray) = self.tray {
+                tray.set_muted_label(self.config.muted);
+            }
+            self.mark_dirty();
+        }
+
+        // Capture a new mute hotkey when recording
+        if self.recording_hotkey {
+            if let Some(captured) = capture_hotkey_input(ctx) {
+                self.recording_hotkey = false;
+                match captured {
+                    Some(spec) => {
+                        match self.hotkey.set(Some(&spec)) {
+                            Ok(()) => {
+                                self.config.mute_hotkey = Some(spec.clone());
+                                self.mark_dirty();
+                                self.toast(format!("Mute hotkey: {spec}"));
+                            }
+                            Err(err) => self.toast(err),
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
         // Check if tray Quit was requested from the menu callback
         let tray_quit = self.tray.as_ref().is_some_and(|t| t.quit_requested());
         if tray_quit {
@@ -2442,6 +2609,147 @@ fn configure_theme(ctx: &egui::Context) {
         ..egui::style::ScrollStyle::solid()
     };
     ctx.set_style(style);
+}
+
+fn draw_mute_badge(painter: &egui::Painter, center: Pos2, radius: f32) {
+    // Subtle dark outer ring for contrast over both light and dark avatars
+    painter.circle_filled(center, radius + 3.0, Color32::from_rgba_unmultiplied(13, 15, 20, 225));
+    painter.circle_filled(center, radius, ACCENT_RED);
+
+    let white = Color32::WHITE;
+    let stroke_w = (radius * 0.13).clamp(2.0, 4.5);
+
+    // Microphone capsule
+    let cap_w = radius * 0.42;
+    let cap_h = radius * 0.62;
+    let cap_rect = Rect::from_center_size(
+        Pos2::new(center.x, center.y - radius * 0.12),
+        Vec2::new(cap_w, cap_h),
+    );
+    painter.rect_filled(cap_rect, CornerRadius::same((cap_w * 0.5) as u8), white);
+
+    // Stand U-arc + stem + base
+    let arc_y = center.y + radius * 0.04;
+    let arc_r = radius * 0.36;
+    let mut pts = Vec::with_capacity(13);
+    for i in 0..=12 {
+        let a = std::f32::consts::PI * (i as f32 / 12.0);
+        pts.push(Pos2::new(
+            center.x + a.cos() * arc_r,
+            arc_y + a.sin() * arc_r * 0.9,
+        ));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(stroke_w * 0.85, white)));
+    let stem_top = arc_y + arc_r * 0.9;
+    let stem_bot = center.y + radius * 0.56;
+    painter.line_segment(
+        [Pos2::new(center.x, stem_top), Pos2::new(center.x, stem_bot)],
+        Stroke::new(stroke_w * 0.85, white),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - radius * 0.24, stem_bot),
+            Pos2::new(center.x + radius * 0.24, stem_bot),
+        ],
+        Stroke::new(stroke_w * 0.85, white),
+    );
+
+    // Diagonal slash (dark halo + crisp white line)
+    let p1 = Pos2::new(center.x - radius * 0.52, center.y - radius * 0.52);
+    let p2 = Pos2::new(center.x + radius * 0.52, center.y + radius * 0.52);
+    painter.line_segment([p1, p2], Stroke::new(stroke_w * 1.9, ACCENT_RED));
+    painter.line_segment([p1, p2], Stroke::new(stroke_w * 1.05, white));
+}
+
+fn capture_hotkey_input(ctx: &egui::Context) -> Option<Option<String>> {
+    ctx.input(|i| {
+        if i.key_pressed(Key::Escape) {
+            return Some(None);
+        }
+        let mods = i.modifiers;
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } = ev
+            {
+                let key_name = match key {
+                    Key::A => "A",
+                    Key::B => "B",
+                    Key::C => "C",
+                    Key::D => "D",
+                    Key::E => "E",
+                    Key::F => "F",
+                    Key::G => "G",
+                    Key::H => "H",
+                    Key::I => "I",
+                    Key::J => "J",
+                    Key::K => "K",
+                    Key::L => "L",
+                    Key::M => "M",
+                    Key::N => "N",
+                    Key::O => "O",
+                    Key::P => "P",
+                    Key::Q => "Q",
+                    Key::R => "R",
+                    Key::S => "S",
+                    Key::T => "T",
+                    Key::U => "U",
+                    Key::V => "V",
+                    Key::W => "W",
+                    Key::X => "X",
+                    Key::Y => "Y",
+                    Key::Z => "Z",
+                    Key::Num0 => "0",
+                    Key::Num1 => "1",
+                    Key::Num2 => "2",
+                    Key::Num3 => "3",
+                    Key::Num4 => "4",
+                    Key::Num5 => "5",
+                    Key::Num6 => "6",
+                    Key::Num7 => "7",
+                    Key::Num8 => "8",
+                    Key::Num9 => "9",
+                    Key::F1 => "F1",
+                    Key::F2 => "F2",
+                    Key::F3 => "F3",
+                    Key::F4 => "F4",
+                    Key::F5 => "F5",
+                    Key::F6 => "F6",
+                    Key::F7 => "F7",
+                    Key::F8 => "F8",
+                    Key::F9 => "F9",
+                    Key::F10 => "F10",
+                    Key::F11 => "F11",
+                    Key::F12 => "F12",
+                    Key::Space => "Space",
+                    Key::Insert => "Insert",
+                    Key::Delete => "Delete",
+                    Key::Home => "Home",
+                    Key::End => "End",
+                    Key::PageUp => "PageUp",
+                    Key::PageDown => "PageDown",
+                    _ => continue,
+                };
+
+                let mut parts = Vec::new();
+                if mods.ctrl {
+                    parts.push("Ctrl");
+                }
+                if mods.alt {
+                    parts.push("Alt");
+                }
+                if mods.shift {
+                    parts.push("Shift");
+                }
+                parts.push(key_name);
+                return Some(Some(parts.join("+")));
+            }
+        }
+        None
+    })
 }
 
 fn draw_checkerboard(painter: &egui::Painter, rect: Rect, tile: f32) {
