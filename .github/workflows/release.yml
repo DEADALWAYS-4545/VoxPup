@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel"
+        required: true
+        default: "beta"
+        type: choice
+        options:
+          - beta
+          - stable
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-release:
+    if: >-
+      github.event_name != 'push' ||
+      startsWith(github.ref, 'refs/tags/') ||
+      !startsWith(github.event.head_commit.message, 'Release v')
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine version and channel
+        id: meta
+        shell: pwsh
+        run: |
+          $isTag = "${{ github.ref }}" -like "refs/tags/v*"
+          $dispatchChannel = "${{ inputs.channel }}"
+
+          if ($isTag) {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag.TrimStart('v', 'V')
+            if ($version -match '-') {
+              $channel = "beta"
+              $prerelease = "true"
+              $makeLatest = "false"
+            } else {
+              $channel = "stable"
+              $prerelease = "false"
+              $makeLatest = "true"
+            }
+          } else {
+            $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+            if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)') {
+              throw "Could not parse base X.Y.Z version from Cargo.toml"
+            }
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            $patch = [int]$Matches[3]
+
+            if ($dispatchChannel -eq "stable") {
+              $version = "$major.$minor.$patch"
+              $tag = "v$version"
+              $channel = "stable"
+              $prerelease = "false"
+              $makeLatest = "true"
+            } else {
+              $nextPatch = $patch + 1
+              $version = "$major.$minor.$nextPatch-beta.${{ github.run_number }}"
+              $tag = "v$version"
+              $channel = "beta"
+              $prerelease = "true"
+              $makeLatest = "false"
+            }
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
+          "make_latest=$makeLatest" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved version=$version tag=$tag channel=$channel prerelease=$prerelease"
+
+      - name: Stamp version into Cargo.toml
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $content = Get-Content -Path "Cargo.toml" -Raw
+          $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
+          Set-Content -Path "Cargo.toml" -Value $updated -NoNewline
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Windows installer and SHA-256
+        shell: pwsh
+        run: |
+          ./scripts/build-installer.ps1 -Version "${{ steps.meta.outputs.version }}" -SkipBuild
+
+      - name: Prepare release notes
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $channel = "${{ steps.meta.outputs.channel }}"
+          $shaFile = "dist/VoxPup-Setup-$version.exe.sha256"
+          $hash = ((Get-Content -Path $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $commitSubject = (git log -1 --pretty=%s).Trim()
+
+          $notes = @"
+          ## VoxPup v$version ($channel)
+
+          - $commitSubject
+
+          SHA256: $hash
+          "@
+          Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: VoxPup ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          make_latest: ${{ steps.meta.outputs.make_latest }}
+          files: |
+            dist/VoxPup-Setup-${{ steps.meta.outputs.version }}.exe
+            dist/VoxPup-Setup-${{ steps.meta.outputs.version }}.exe.sha256
+            dist/VoxPup-Setup.exe

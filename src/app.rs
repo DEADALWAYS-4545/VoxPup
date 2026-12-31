@@ -1,12 +1,14 @@
 use crate::audio::AudioCapture;
 use crate::avatar::{generate_default_avatar, load_image_frames, AvatarSlot, LoadedFrame};
-use crate::config::{AppConfig, BgMode, MaskMode};
+use crate::config::{AppConfig, BgMode, MaskMode, UpdateChannel};
+use crate::updater::{self, UpdateInfo};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 // Modern dark obsidian palette
@@ -217,6 +219,27 @@ impl SlotState {
     }
 }
 
+enum UpdateState {
+    Idle,
+    Checking,
+    Available(UpdateInfo),
+    UpToDate,
+    Downloading(UpdateInfo),
+    Applying(UpdateInfo),
+    Error(String),
+}
+
+enum UpdateEvent {
+    CheckFinished {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    DownloadFinished {
+        info: UpdateInfo,
+        result: Result<PathBuf, String>,
+    },
+}
+
 pub struct PngTuberApp {
     config: AppConfig,
     audio: AudioCapture,
@@ -255,6 +278,11 @@ pub struct PngTuberApp {
     show_onboarding: bool,
     onboarding_step: usize,
     pending_prefer_igpu: Option<bool>,
+
+    // Git-driven auto-updater state
+    update_state: UpdateState,
+    update_dismissed: bool,
+    update_rx: Option<Receiver<UpdateEvent>>,
 }
 
 impl PngTuberApp {
@@ -290,8 +318,10 @@ impl PngTuberApp {
         }
 
         let show_onboarding = !config.onboarding_done;
+        let auto_check = config.auto_check_updates;
+        let update_channel = config.update_channel;
 
-        Self {
+        let mut app = Self {
             config,
             audio,
             hide_ui: false,
@@ -320,7 +350,231 @@ impl PngTuberApp {
             show_onboarding,
             onboarding_step: 0,
             pending_prefer_igpu: None,
+            update_state: UpdateState::Idle,
+            update_dismissed: false,
+            update_rx: None,
+        };
+
+        if auto_check {
+            app.start_update_check(update_channel, false);
         }
+
+        app
+    }
+
+    fn start_update_check(&mut self, channel: UpdateChannel, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Applying(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        if manual {
+            self.update_dismissed = false;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = updater::check_for_updates(channel);
+            let _ = tx.send(UpdateEvent::CheckFinished { manual, result });
+        });
+    }
+
+    fn start_update_download(&mut self, info: UpdateInfo) {
+        if matches!(
+            self.update_state,
+            UpdateState::Downloading(_) | UpdateState::Applying(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Downloading(info.clone());
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = updater::download_and_verify(&info);
+            let _ = tx.send(UpdateEvent::DownloadFinished { info, result });
+        });
+    }
+
+    fn poll_update_events(&mut self) {
+        let Some(ref rx) = self.update_rx else {
+            return;
+        };
+        let Ok(event) = rx.try_recv() else {
+            return;
+        };
+        self.update_rx = None;
+
+        match event {
+            UpdateEvent::CheckFinished { manual, result } => match result {
+                Ok(Some(info)) => {
+                    self.update_dismissed = false;
+                    self.update_state = UpdateState::Available(info);
+                }
+                Ok(None) => {
+                    self.update_state = UpdateState::UpToDate;
+                    if manual {
+                        self.toast("You're on the latest version");
+                    }
+                }
+                Err(err) => {
+                    self.update_state = if manual {
+                        self.toast(format!("Update check failed: {err}"));
+                        UpdateState::Error(err)
+                    } else {
+                        UpdateState::Idle
+                    };
+                }
+            },
+            UpdateEvent::DownloadFinished { info, result } => match result {
+                Ok(path) => {
+                    self.update_state = UpdateState::Applying(info.clone());
+                    if let Err(err) = updater::launch_apply_and_exit(&info, &path) {
+                        self.toast(format!("Update failed: {err}"));
+                        self.update_state = UpdateState::Error(err);
+                    }
+                }
+                Err(err) => {
+                    self.toast(format!("Update failed: {err}"));
+                    self.update_state = UpdateState::Error(err);
+                }
+            },
+        }
+    }
+
+    fn draw_update_banner(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if self.update_dismissed {
+            return;
+        }
+        let info_clone = match &self.update_state {
+            UpdateState::Available(info)
+            | UpdateState::Downloading(info)
+            | UpdateState::Applying(info) => info.clone(),
+            _ => return,
+        };
+        let is_downloading = matches!(self.update_state, UpdateState::Downloading(_));
+        let is_applying = matches!(self.update_state, UpdateState::Applying(_));
+
+        egui::Frame::new()
+            .fill(Color32::from_rgb(28, 34, 52))
+            .stroke(Stroke::new(1.0_f32, ACCENT))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Update v{}", info_clone.version))
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    let badge_text = if info_clone.prerelease { "Beta" } else { "Stable" };
+                    let badge_color = if info_clone.prerelease {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_GREEN
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            badge_color.r(),
+                            badge_color.g(),
+                            badge_color.b(),
+                            38,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, badge_color))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(badge_text).size(10.0).strong().color(badge_color));
+                        });
+                });
+
+                if info_clone.expected_sha256.is_some() {
+                    ui.label(
+                        RichText::new("SHA-256 verified release")
+                            .size(10.5)
+                            .color(ACCENT_GREEN),
+                    );
+                }
+
+                let notes = updater::format_notes_for_display(&info_clone.release_notes);
+                if !notes.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("update_notes_scroll")
+                        .max_height(68.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(notes).size(11.0).color(TEXT_MUTED));
+                        });
+                }
+
+                ui.add_space(6.0);
+                if is_downloading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Downloading & verifying SHA-256…")
+                                .size(11.5)
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                } else if is_applying {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Installing & restarting…")
+                                .size(11.5)
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let apply_btn = egui::Button::new(
+                            RichText::new("Update & Restart")
+                                .size(11.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(118.0, 26.0));
+                        if ui.add(apply_btn).clicked() {
+                            self.start_update_download(info_clone.clone());
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Download").size(11.0).color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_CONTROL)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(72.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(info_clone.html_url.clone()));
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Dismiss").size(11.0).color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(56.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.update_dismissed = true;
+                        }
+                    });
+                }
+            });
+
+        ui.add_space(10.0);
     }
 
     fn builtin_key(speaking: bool, blinking: bool) -> String {
@@ -1235,6 +1489,8 @@ impl PngTuberApp {
 
         ui.add_space(10.0);
 
+        self.draw_update_banner(ctx, ui);
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1585,6 +1841,90 @@ impl PngTuberApp {
             }
         });
 
+        ui.add_space(8.0);
+
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Updates  ·  v{}", updater::CURRENT_VERSION))
+                .size(12.0)
+                .color(TEXT_MUTED),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Channel").size(12.0).color(TEXT_PRIMARY));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if seg_pill(
+                        ui,
+                        "Beta",
+                        self.config.update_channel == UpdateChannel::Beta,
+                    ) {
+                        self.config.update_channel = UpdateChannel::Beta;
+                        changed = true;
+                    }
+                    if seg_pill(
+                        ui,
+                        "Stable",
+                        self.config.update_channel == UpdateChannel::Stable,
+                    ) {
+                        self.config.update_channel = UpdateChannel::Stable;
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            changed |= toggle_row(
+                ui,
+                "Auto-check on startup",
+                &mut self.config.auto_check_updates,
+            );
+            ui.add_space(6.0);
+
+            let busy = matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Applying(_)
+            );
+            ui.horizontal(|ui| {
+                let check_label = match self.update_state {
+                    UpdateState::Checking => "Checking…",
+                    UpdateState::Downloading(_) => "Downloading…",
+                    UpdateState::Applying(_) => "Installing…",
+                    _ => "Check for Updates",
+                };
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new(check_label).size(11.5).color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_CONTROL)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(136.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    self.start_update_check(self.config.update_channel, true);
+                }
+
+                match &self.update_state {
+                    UpdateState::UpToDate => {
+                        ui.label(RichText::new("Up to date").size(11.0).color(ACCENT_GREEN));
+                    }
+                    UpdateState::Available(info) => {
+                        ui.label(
+                            RichText::new(format!("v{} available", info.version))
+                                .size(11.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                    UpdateState::Error(err) => {
+                        ui.label(RichText::new("Check failed").size(11.0).color(ACCENT_RED))
+                            .on_hover_text(err);
+                    }
+                    _ => {}
+                }
+            });
+        });
+
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
@@ -1816,6 +2156,7 @@ impl eframe::App for PngTuberApp {
         }
 
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        self.poll_update_events();
         self.ensure_all_textures(ctx);
         self.update_simulation(dt);
 

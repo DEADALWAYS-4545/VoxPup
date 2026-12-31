@@ -21,6 +21,21 @@ impl MaskMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "Stable",
+            UpdateChannel::Beta => "Beta",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BgMode {
     Dark,
     Transparent,
@@ -87,6 +102,10 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub prefer_igpu: bool,
     pub onboarding_done: bool,
+
+    // Updates
+    pub update_channel: UpdateChannel,
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -128,6 +147,9 @@ impl Default for AppConfig {
             always_on_top: false,
             prefer_igpu: false,
             onboarding_done: false,
+
+            update_channel: UpdateChannel::Stable,
+            auto_check_updates: true,
         }
     }
 }

@@ -14,6 +14,7 @@ mod app;
 mod audio;
 mod avatar;
 mod config;
+mod updater;
 
 use app::PngTuberApp;
 use config::AppConfig;
