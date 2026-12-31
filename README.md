@@ -1,0 +1,41 @@
+# VoxPup
+
+A lightweight native Rust PNGTuber app inspired by **Fugi Reactive Images** that reacts in real time to your microphone and lets you swap and customize your avatar images and animated GIFs directly inside the app.
+
+## Features
+
+- **Editable Fugi-style Image Slots** (`Images` tab)
+  - Separate slots for **Inactive / Idle**, **Speaking / Active**, **Idle Blink**, and **Speaking Blink**
+  - Click **Browse...** (`PNG`, `JPG`, `WebP`, `GIF`) or **drag & drop** image files directly onto any slot
+  - Built-in procedural mascot avatars work out of the box before you upload your own art
+- **Real-time Microphone Reactivity** (`Mic` tab)
+  - Input device selector + refresh + mute toggle
+  - Live animated volume bar with activation threshold marker
+  - Adjustable **Threshold**, **Mic Gain**, and **Speaking Hold Time** (prevents mouth flicker between words)
+  - **Hold to Test Speak** button for testing animations without talking
+- **Discord / Fugi Reactive Effects** (`Effects` tab)
+  - **Inactive Brightness** (dim when quiet, classic Fugi feel)
+  - **Bounce Height** + optional continuous bob while speaking
+  - **Pop Scale on Speak**, overall **Scale**, **X/Y Offset**, and **Flip Horizontal**
+  - **Mask Mode** (default `Full PNG`): optionally switch to `Rounded` or `Circle`
+  - **Speaking Ring** (optional, off by default): customizable color and width
+  - Configurable auto **Blinking** interval and duration
+- **OBS / Stage Mode** (`Stage` tab)
+  - Background presets: `Dark`, `Transparent`, `Green Screen`, `Blue Screen`, `Magenta`, or `Custom`
+  - **Always on Top** window toggle
+  - Press `Tab` (or click **OBS Mode**) to hide all controls for clean capture; press `Tab` / `Esc` or double-click the stage to bring controls back
+- **Auto-saved Settings**
+  - Persisted automatically to `%APPDATA%\voxpup\voxpup\config\config.json`
+
+## Build & Run
+
+```powershell
+# Build (automatically closes a running instance first)
+.\build.ps1 -Run
+```
+
+Or run the already-compiled executable:
+
+```powershell
+.\target\release\voxpup.exe
+```
