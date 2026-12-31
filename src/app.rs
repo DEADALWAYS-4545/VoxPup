@@ -1843,85 +1843,88 @@ impl PngTuberApp {
 
         ui.add_space(8.0);
 
-        egui::CollapsingHeader::new(
-            RichText::new(format!("Updates  ·  v{}", updater::CURRENT_VERSION))
-                .size(12.0)
-                .color(TEXT_MUTED),
-        )
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Channel").size(12.0).color(TEXT_PRIMARY));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if seg_pill(
-                        ui,
-                        "Beta",
-                        self.config.update_channel == UpdateChannel::Beta,
-                    ) {
-                        self.config.update_channel = UpdateChannel::Beta;
-                        changed = true;
+        card_frame().show(ui, |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Updates  ·  v{}", updater::CURRENT_VERSION))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Channel").size(12.0).color(TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if seg_pill(
+                            ui,
+                            "Beta",
+                            self.config.update_channel == UpdateChannel::Beta,
+                        ) {
+                            self.config.update_channel = UpdateChannel::Beta;
+                            changed = true;
+                        }
+                        if seg_pill(
+                            ui,
+                            "Stable",
+                            self.config.update_channel == UpdateChannel::Stable,
+                        ) {
+                            self.config.update_channel = UpdateChannel::Stable;
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                changed |= toggle_row(
+                    ui,
+                    "Auto-check on startup",
+                    &mut self.config.auto_check_updates,
+                );
+                ui.add_space(6.0);
+
+                let busy = matches!(
+                    self.update_state,
+                    UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Applying(_)
+                );
+                ui.horizontal(|ui| {
+                    let check_label = match self.update_state {
+                        UpdateState::Checking => "Checking…",
+                        UpdateState::Downloading(_) => "Downloading…",
+                        UpdateState::Applying(_) => "Installing…",
+                        _ => "Check for Updates",
+                    };
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(
+                                RichText::new(check_label).size(11.5).color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_CONTROL)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(136.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_check(self.config.update_channel, true);
                     }
-                    if seg_pill(
-                        ui,
-                        "Stable",
-                        self.config.update_channel == UpdateChannel::Stable,
-                    ) {
-                        self.config.update_channel = UpdateChannel::Stable;
-                        changed = true;
+
+                    match &self.update_state {
+                        UpdateState::UpToDate => {
+                            ui.label(RichText::new("Up to date").size(11.0).color(ACCENT_GREEN));
+                        }
+                        UpdateState::Available(info) => {
+                            ui.label(
+                                RichText::new(format!("v{} available", info.version))
+                                    .size(11.0)
+                                    .color(ACCENT_AMBER),
+                            );
+                        }
+                        UpdateState::Error(err) => {
+                            ui.label(RichText::new("Check failed").size(11.0).color(ACCENT_RED))
+                                .on_hover_text(err);
+                        }
+                        _ => {}
                     }
                 });
-            });
-            ui.add_space(4.0);
-            changed |= toggle_row(
-                ui,
-                "Auto-check on startup",
-                &mut self.config.auto_check_updates,
-            );
-            ui.add_space(6.0);
-
-            let busy = matches!(
-                self.update_state,
-                UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Applying(_)
-            );
-            ui.horizontal(|ui| {
-                let check_label = match self.update_state {
-                    UpdateState::Checking => "Checking…",
-                    UpdateState::Downloading(_) => "Downloading…",
-                    UpdateState::Applying(_) => "Installing…",
-                    _ => "Check for Updates",
-                };
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(
-                            RichText::new(check_label).size(11.5).color(TEXT_PRIMARY),
-                        )
-                        .fill(BG_CONTROL)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(136.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_update_check(self.config.update_channel, true);
-                }
-
-                match &self.update_state {
-                    UpdateState::UpToDate => {
-                        ui.label(RichText::new("Up to date").size(11.0).color(ACCENT_GREEN));
-                    }
-                    UpdateState::Available(info) => {
-                        ui.label(
-                            RichText::new(format!("v{} available", info.version))
-                                .size(11.0)
-                                .color(ACCENT_AMBER),
-                        );
-                    }
-                    UpdateState::Error(err) => {
-                        ui.label(RichText::new("Check failed").size(11.0).color(ACCENT_RED))
-                            .on_hover_text(err);
-                    }
-                    _ => {}
-                }
             });
         });
 
@@ -1945,13 +1948,14 @@ impl PngTuberApp {
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
+            let half_w = ((ui.available_width() - 8.0) / 2.0).max(80.0);
             let guide_btn = egui::Button::new(
                 RichText::new("Guide").size(12.0).color(TEXT_PRIMARY),
             )
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(9))
-            .min_size(Vec2::new(150.0, 30.0));
+            .min_size(Vec2::new(half_w, 30.0));
             if ui.add(guide_btn).clicked() {
                 self.onboarding_step = 0;
                 self.show_onboarding = true;
@@ -2289,7 +2293,20 @@ fn configure_theme(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.selection.bg_fill = ACCENT;
+    visuals.extreme_bg_color = Color32::from_rgb(16, 18, 25);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 32, 44);
     ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: false,
+        bar_width: 6.0,
+        handle_min_length: 28.0,
+        bar_inner_margin: 6.0,
+        bar_outer_margin: 2.0,
+        ..egui::style::ScrollStyle::solid()
+    };
+    ctx.set_style(style);
 }
 
 fn draw_checkerboard(painter: &egui::Painter, rect: Rect, tile: f32) {
