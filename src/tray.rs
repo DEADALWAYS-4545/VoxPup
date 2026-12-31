@@ -9,14 +9,74 @@ pub enum TrayAction {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::TrayAction;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const WM_CLOSE: u32 = 0x0010;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    fn find_app_hwnd() -> *mut c_void {
+        let title: Vec<u16> = "VoxPup".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { FindWindowW(ptr::null(), title.as_ptr()) }
+    }
+
+    pub fn show_app_window() {
+        let hwnd = find_app_hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    pub fn hide_app_window() {
+        let hwnd = find_app_hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn is_app_window_visible() -> bool {
+        let hwnd = find_app_hwnd();
+        if hwnd.is_null() {
+            return true;
+        }
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+
+    fn post_close_to_app_window() {
+        let hwnd = find_app_hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
     pub struct TrayState {
-        _icon: TrayIcon,
+        icon: Option<TrayIcon>,
         mute_item: MenuItem,
         queue: Arc<Mutex<Vec<TrayAction>>>,
+        quit_requested: Arc<AtomicBool>,
     }
 
     impl TrayState {
@@ -56,8 +116,9 @@ mod imp {
                 .ok()?;
 
             let queue: Arc<Mutex<Vec<TrayAction>>> = Arc::new(Mutex::new(Vec::new()));
+            let quit_requested = Arc::new(AtomicBool::new(false));
 
-            // Wake egui immediately on tray clicks even when the window is hidden.
+            // Handle tray icon clicks directly via Win32 so restoring works even if egui is paused.
             let q_click = Arc::clone(&queue);
             let ctx_click = ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |ev| {
@@ -73,6 +134,7 @@ mod imp {
                     }
                 );
                 if trigger {
+                    show_app_window();
                     if let Ok(mut q) = q_click.lock() {
                         q.push(TrayAction::Show);
                     }
@@ -81,31 +143,43 @@ mod imp {
             }));
 
             let q_menu = Arc::clone(&queue);
+            let quit_flag = Arc::clone(&quit_requested);
             let ctx_menu = ctx;
             MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-                let action = if ev.id == id_show {
-                    Some(TrayAction::Show)
-                } else if ev.id == id_mute {
-                    Some(TrayAction::ToggleMute)
-                } else if ev.id == id_obs {
-                    Some(TrayAction::ToggleObs)
-                } else if ev.id == id_quit {
-                    Some(TrayAction::Quit)
-                } else {
-                    None
-                };
-                if let Some(a) = action {
+                if ev.id == id_show {
+                    show_app_window();
                     if let Ok(mut q) = q_menu.lock() {
-                        q.push(a);
+                        q.push(TrayAction::Show);
                     }
+                    ctx_menu.request_repaint();
+                } else if ev.id == id_mute {
+                    if let Ok(mut q) = q_menu.lock() {
+                        q.push(TrayAction::ToggleMute);
+                    }
+                    ctx_menu.request_repaint();
+                } else if ev.id == id_obs {
+                    show_app_window();
+                    if let Ok(mut q) = q_menu.lock() {
+                        q.push(TrayAction::ToggleObs);
+                    }
+                    ctx_menu.request_repaint();
+                } else if ev.id == id_quit {
+                    quit_flag.store(true, Ordering::SeqCst);
+                    if let Ok(mut q) = q_menu.lock() {
+                        q.push(TrayAction::Quit);
+                    }
+                    // Show + post WM_CLOSE so the app event loop wakes up and shuts down cleanly even when hidden.
+                    show_app_window();
+                    post_close_to_app_window();
                     ctx_menu.request_repaint();
                 }
             }));
 
             Some(Self {
-                _icon: tray,
+                icon: Some(tray),
                 mute_item,
                 queue,
+                quit_requested,
             })
         }
 
@@ -117,18 +191,27 @@ mod imp {
             });
         }
 
+        pub fn quit_requested(&self) -> bool {
+            self.quit_requested.load(Ordering::SeqCst)
+        }
+
         pub fn poll_events(&self) -> Vec<TrayAction> {
             match self.queue.lock() {
                 Ok(mut q) => std::mem::take(&mut *q),
                 Err(_) => Vec::new(),
             }
         }
+
+        pub fn remove(&mut self) {
+            TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+            MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+            let _ = self.icon.take();
+        }
     }
 
     impl Drop for TrayState {
         fn drop(&mut self) {
-            TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
-            MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+            self.remove();
         }
     }
 }
@@ -136,16 +219,25 @@ mod imp {
 #[cfg(not(target_os = "windows"))]
 mod imp {
     use super::TrayAction;
+    pub fn show_app_window() {}
+    pub fn hide_app_window() {}
+    pub fn is_app_window_visible() -> bool {
+        true
+    }
     pub struct TrayState;
     impl TrayState {
         pub fn new(_initial_muted: bool, _ctx: egui::Context) -> Option<Self> {
             None
         }
         pub fn set_muted_label(&self, _muted: bool) {}
+        pub fn quit_requested(&self) -> bool {
+            false
+        }
         pub fn poll_events(&self) -> Vec<TrayAction> {
             Vec::new()
         }
+        pub fn remove(&mut self) {}
     }
 }
 
-pub use imp::TrayState;
+pub use imp::{hide_app_window, is_app_window_visible, show_app_window, TrayState};

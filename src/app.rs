@@ -2210,16 +2210,15 @@ impl eframe::App for PngTuberApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window close -> minimize to system tray when enabled
-        if self.config.close_to_tray
-            && self.tray.is_some()
-            && !self.allow_quit
-            && ctx.input(|i| i.viewport().close_requested())
-        {
+        // Check if tray Quit was requested from the menu callback
+        let tray_quit = self.tray.as_ref().is_some_and(|t| t.quit_requested());
+        if tray_quit {
+            self.allow_quit = true;
             let _ = self.config.save();
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.hidden_to_tray = true;
+            if let Some(mut tray) = self.tray.take() {
+                tray.remove();
+            }
+            std::process::exit(0);
         }
 
         // Handle system tray menu & click actions
@@ -2232,7 +2231,7 @@ impl eframe::App for PngTuberApp {
             match action {
                 TrayAction::Show => {
                     self.hidden_to_tray = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    crate::tray::show_app_window();
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -2247,18 +2246,37 @@ impl eframe::App for PngTuberApp {
                 TrayAction::ToggleObs => {
                     self.hidden_to_tray = false;
                     self.hide_ui = !self.hide_ui;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    crate::tray::show_app_window();
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::Quit => {
                     self.allow_quit = true;
                     let _ = self.config.save();
-                    // Drop tray icon immediately so no ghost icon remains in Windows notification area.
-                    drop(self.tray.take());
+                    if let Some(mut tray) = self.tray.take() {
+                        tray.remove();
+                    }
                     std::process::exit(0);
                 }
             }
+        }
+
+        // Intercept window close -> hide to system tray when enabled (using Win32 ShowWindow
+        // so winit keeps pumping tray/menu messages).
+        if self.config.close_to_tray
+            && self.tray.is_some()
+            && !self.allow_quit
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            let _ = self.config.save();
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            crate::tray::hide_app_window();
+            self.hidden_to_tray = true;
+        }
+
+        // Keep hidden_to_tray synced if another launch restored our window via ShowWindow.
+        if self.hidden_to_tray && crate::tray::is_app_window_visible() {
+            self.hidden_to_tray = false;
         }
 
         // When hidden in tray, avoid busy rendering while staying responsive to tray events.
